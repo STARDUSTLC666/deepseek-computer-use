@@ -301,18 +301,19 @@ test('profile grants persist, revocation invalidates old handles, and retry does
   await installed.release(agent);
 });
 
-test('releasing an unscoped environment cancels its pending application consent', async () => {
-  let resolve, observed
-  const pending = new Promise(done => { resolve = done })
-  const access = createAccess({ approval:{request:async input=>{observed=input.signal; return pending}} }, resolveConfig(), {control(){}})
-  const ensured = access.ensure(window.app, {})
-  // ensure() begins by asynchronously refreshing the store before opening consent.
-  for (let index=0; index<20 && !observed; index++) await new Promise(done=>setImmediate(done))
-  assert.ok(observed)
+test('releasing an unscoped environment cancels its pending application consent', { timeout: 5000 }, async () => {
+  const prompt = Promise.withResolvers()
+  const decision = Promise.withResolvers()
+  const access = createAccess({ approval: { request(input) {
+    prompt.resolve(input.signal)
+    return decision.promise
+  } } }, resolveConfig(), { control() {} })
+  const rejected = assert.rejects(access.ensure(window.app, {}), { code: 'APP_ACCESS_REVOKED' })
+  const signal = await prompt.promise
   access.forget(undefined)
-  resolve('allowed-once')
-  await assert.rejects(ensured)
-  assert.equal(observed.aborted, true)
+  decision.resolve('allowed-once')
+  await rejected
+  assert.equal(signal.aborted, true)
   assert.deepEqual((await access.applications()).sessionGrants, [])
   await access.dispose()
 });
