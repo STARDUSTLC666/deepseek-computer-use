@@ -48,6 +48,9 @@ public interface IPlatformDriver : IDisposable
     Dictionary<string, object> InvalidateState(Dictionary<string, object> p);
     Dictionary<string, object> StartAudioRecording(Dictionary<string, object> p);
     Dictionary<string, object> StopAudioRecording(Dictionary<string, object> p);
+    Dictionary<string, object> HitTest(Dictionary<string, object> p);
+    Dictionary<string, object> FocusedElement(Dictionary<string, object> p);
+    Dictionary<string, object> FindElement(Dictionary<string, object> p);
 }
 
 /// Per-request time budget. Codex sends x-oai-cua-request-budget-ms with every call
@@ -154,9 +157,45 @@ public class WindowsDriver : IPlatformDriver
     [DllImport("user32.dll")] static extern IntPtr GetWindowDC(IntPtr hwnd);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
     [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, uint op);
+    [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")] static extern int DwmGetWindowAttributeInt(IntPtr hwnd, int attr, out int value, int size);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint dpiX, out uint dpiY);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "QueryFullProcessImageNameW")] static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder name, ref uint size);
+    [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr process, out long creation, out long exit, out long kernel, out long user);
+    [DllImport("user32.dll")] static extern IntPtr GetLastActivePopup(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "VkKeyScanExW")] static extern short VkKeyScanEx(char ch, IntPtr layout);
+    [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc cb, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
+    [DllImport("shell32.dll")] static extern int SHGetPropertyStoreForWindow(IntPtr hwnd, ref Guid riid, out IPropertyStore store);
+    [DllImport("ole32.dll")] static extern int PropVariantClear(ref PROPVARIANT value);
 
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct GUITHREADINFO
+    {
+        public int cbSize; public uint flags;
+        public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret;
+        public RECT rcCaret;
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct PROPERTYKEY { public Guid fmtid; public uint pid; }
+
+    // PROPVARIANT: vt plus three reserved words, then a pointer-sized union (24 bytes on x64, 16 on x86).
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROPVARIANT { public ushort vt; public ushort r1, r2, r3; public IntPtr p1; public IntPtr p2; }
+
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out uint count);
+        [PreserveSig] int GetAt(uint index, out PROPERTYKEY key);
+        [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT value);
+        [PreserveSig] int SetValue(ref PROPERTYKEY key, ref PROPVARIANT value);
+        [PreserveSig] int Commit();
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
@@ -196,10 +235,12 @@ public class WindowsDriver : IPlatformDriver
         public long WindowId;
         public DateTime At;
         public Dictionary<long, AutomationElement> Elements = new Dictionary<long, AutomationElement>();
+        public Dictionary<long, ElementFacts> Facts = new Dictionary<long, ElementFacts>();
+        public Dictionary<string, long> IndexByRuntime = new Dictionary<string, long>();
         public Dictionary<long, string> FallbackLabels = new Dictionary<long, string>();
         public List<object> Summary = new List<object>();
         public HashSet<string> RuntimeIds = new HashSet<string>();
-        public bool IncludeMenus, Details, HasUnreadableElements;
+        public bool IncludeMenus, Details, HasUnreadableElements, Truncated;
         public int MaxDepth;
     }
 
@@ -341,9 +382,7 @@ public class WindowsDriver : IPlatformDriver
     void AssertAppApproved(IntPtr h)
     {
         if (!_requireAppApproval) return;
-        uint pid;
-        GetWindowThreadProcessId(h, out pid);
-        string id = AppIdOf(pid);
+        string id = AppIdOfWindow(h);
         if (id == null) throw new ToolError("app_identity_unavailable", "the helper could not identify the window owner");
         lock (_sync) { if (_approvedApps.Contains(id)) return; }
         throw new ToolError("app_not_approved", "the Computer Use policy has not approved '" + id + "' yet. Approve the app through the DSH approval prompt before acting on its windows.");
@@ -534,7 +573,7 @@ public class WindowsDriver : IPlatformDriver
         throw new ToolError("cancelled_by_user", EscMessage);
     }
 
-    const int ProtocolVersion = 3;
+    const int ProtocolVersion = 4;
 
     static string InterruptMarkerPath(string token)
     {
@@ -590,10 +629,17 @@ public class WindowsDriver : IPlatformDriver
         {
             StringBuilder name = new StringBuilder(128);
             uint needed;
-            return !GetUserObjectInformationW(desktop, 2, name, (uint)name.Capacity * 2, out needed)
-                || !name.ToString().Equals("Default", StringComparison.OrdinalIgnoreCase);
+            if (!GetUserObjectInformationW(desktop, 2, name, (uint)name.Capacity * 2, out needed)
+                || !name.ToString().Equals("Default", StringComparison.OrdinalIgnoreCase)) return true;
         }
         finally { CloseDesktop(desktop); }
+        // The lock screen curtain (LockApp) is shown on the Default desktop before the
+        // credential prompt takes over the input desktop, so its foreground window counts too.
+        IntPtr fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero) return false;
+        uint pid;
+        GetWindowThreadProcessId(fg, out pid);
+        return string.Equals(ProcessNameOf(pid), "LockApp", StringComparison.OrdinalIgnoreCase);
     }
 
     static void AssertUnlocked()
@@ -687,64 +733,186 @@ public class WindowsDriver : IPlatformDriver
         return d;
     }
 
-    static string ProcessPathOf(uint pid)
+    /// What the helper can learn about a process through PROCESS_QUERY_LIMITED_INFORMATION.
+    /// Process.GetProcessById + MainModule enumerated every module and failed for elevated
+    /// processes; this path costs a few system calls and works across integrity levels.
+    sealed class ProcessFacts
     {
+        public uint Pid;
+        public string Path;      // rooted image path, or null when the process cannot be opened
+        public string Name;      // image name without extension, or "unknown"
+        public string Aumid;     // package application id, or null
+        public DateTime? Started;
+        public bool Elevated;    // runs at a higher integrity than this helper (input would be dropped by UIPI)
+    }
+
+    static readonly bool _helperElevated = CurrentProcessElevated();
+
+    static bool CurrentProcessElevated()
+    {
+        try { using (Process self = Process.GetCurrentProcess()) return TokenElevated(self.Handle) == true; }
+        catch { return false; }
+    }
+
+    /// True/false when the token can be read; null when access is denied.
+    static bool? TokenElevated(IntPtr process)
+    {
+        IntPtr token;
+        if (!OpenProcessToken(process, 8, out token)) return null; // TOKEN_QUERY
         try
         {
-            using (Process p = Process.GetProcessById((int)pid))
-            {
-                try { return p.MainModule.FileName; }
-                catch { return p.ProcessName; }
-            }
+            int elevation = 0, returned;
+            if (!GetTokenInformation(token, 20, out elevation, sizeof(int), out returned)) return null; // TokenElevation
+            return elevation != 0;
         }
-        catch { return "unknown"; }
+        finally { CloseHandle(token); }
     }
 
-    static string ProcessNameOf(uint pid)
+    static ProcessFacts FactsOf(uint pid)
     {
-        try { using (Process p = Process.GetProcessById((int)pid)) return p.ProcessName; }
-        catch { return "unknown"; }
-    }
-
-    static string AumidOf(uint pid)
-    {
-        IntPtr process = OpenProcess(0x1000, false, pid);
-        if (process == IntPtr.Zero) return null;
+        ProcessFacts facts = new ProcessFacts { Pid = pid, Name = "unknown" };
+        IntPtr process = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (process == IntPtr.Zero) { facts.Elevated = !_helperElevated; return facts; }
         try
         {
-            uint length = 0;
-            if (GetApplicationUserModelId(process, ref length, null) != 122 || length == 0 || length > 2048) return null;
-            StringBuilder id = new StringBuilder((int)length);
-            return GetApplicationUserModelId(process, ref length, id) == 0 ? id.ToString() : null;
+            StringBuilder image = new StringBuilder(1024);
+            uint size = (uint)image.Capacity;
+            if (QueryFullProcessImageName(process, 0, image, ref size) && size > 0)
+            {
+                facts.Path = image.ToString(0, (int)size);
+                facts.Name = System.IO.Path.GetFileNameWithoutExtension(facts.Path);
+            }
+            long creation, exit, kernel, user;
+            if (GetProcessTimes(process, out creation, out exit, out kernel, out user) && creation > 0)
+                facts.Started = DateTime.FromFileTimeUtc(creation);
+            facts.Aumid = ProcessAumid(process);
+            // A token we cannot read belongs to an elevated or foreign-user process.
+            if (!_helperElevated) facts.Elevated = TokenElevated(process) != false;
         }
         finally { CloseHandle(process); }
+        return facts;
     }
 
-    static string AppIdOf(uint pid)
+    static string ProcessAumid(IntPtr process)
     {
-        string path = ProcessPathOf(pid);
-        return AumidOf(pid) ?? (Path.IsPathRooted(path) ? path : null);
+        uint length = 0;
+        if (GetApplicationUserModelId(process, ref length, null) != 122 || length == 0 || length > 2048) return null;
+        StringBuilder id = new StringBuilder((int)length);
+        return GetApplicationUserModelId(process, ref length, id) == 0 ? id.ToString() : null;
     }
 
-    Dictionary<string, object> AppOf(uint pid)
+    static string ProcessNameOf(uint pid) { return FactsOf(pid).Name; }
+
+    // ---- application identity ----
+    // UWP apps draw inside ApplicationFrameHost.exe frames, so the frame's process says
+    // nothing about the app. The frame carries the hosted app's AUMID as a window
+    // property, and its CoreWindow child belongs to the app's own process.
+    static readonly PROPERTYKEY PKEY_AppUserModel_ID = new PROPERTYKEY { fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), pid = 5 };
+
+    static bool IsFrameHost(IntPtr h)
     {
-        Dictionary<string, object> app = new Dictionary<string, object>();
-        string full = ProcessPathOf(pid);
-        string executable = Path.IsPathRooted(full) ? full : null;
-        string aumid = AumidOf(pid);
-        app["id"] = aumid ?? executable;
-        app["executablePath"] = executable;
-        app["aumid"] = aumid;
-        app["name"] = Path.GetFileNameWithoutExtension(full);
-        app["displayName"] = ProcessNameOf(pid);
-        app["pid"] = (long)pid;
+        return ClassOf(h) == "ApplicationFrameWindow";
+    }
+
+    static string WindowAumid(IntPtr h)
+    {
+        IPropertyStore store = null;
         try
         {
-            using (Process proc = Process.GetProcessById((int)pid))
-                app["lastUsedDate"] = proc.StartTime.ToUniversalTime().ToString("o");
+            Guid iid = typeof(IPropertyStore).GUID;
+            if (SHGetPropertyStoreForWindow(h, ref iid, out store) != 0 || store == null) return null;
+            PROPERTYKEY key = PKEY_AppUserModel_ID;
+            PROPVARIANT value;
+            if (store.GetValue(ref key, out value) != 0) return null;
+            try { return value.vt == 31 && value.p1 != IntPtr.Zero ? Marshal.PtrToStringUni(value.p1) : null; } // VT_LPWSTR
+            finally { PropVariantClear(ref value); }
         }
-        catch { }
+        catch (Exception) { return null; } // the shell property store is optional; identity falls back to the process
+        finally { if (store != null) Marshal.ReleaseComObject(store); }
+    }
+
+    static uint HostedPid(IntPtr frame)
+    {
+        uint framePid = PidOf(frame), hosted = 0;
+        EnumChildWindows(frame, delegate(IntPtr child, IntPtr lp)
+        {
+            if (ClassOf(child) != "Windows.UI.Core.CoreWindow") return true;
+            uint pid = PidOf(child);
+            if (pid != 0 && pid != framePid) { hosted = pid; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return hosted;
+    }
+
+    sealed class WindowApp
+    {
+        public string Id;
+        public ProcessFacts Owner;   // the process that owns the HWND
+        public ProcessFacts Hosted;  // UWP: the app process behind the frame, when it is attached
+        public string Aumid;
+        public string DisplayName;
+    }
+
+    static readonly Dictionary<string, string> _descriptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    static string DescriptionOf(string path)
+    {
+        lock (_descriptions)
+        {
+            string cached;
+            if (_descriptions.TryGetValue(path, out cached)) return cached;
+        }
+        string description = null;
+        try { description = FileVersionInfo.GetVersionInfo(path).FileDescription; }
+        catch (Exception) { description = null; } // version resources are optional
+        if (description != null) description = description.Trim();
+        if (string.IsNullOrEmpty(description)) description = null;
+        lock (_descriptions)
+        {
+            if (_descriptions.Count > 512) _descriptions.Clear();
+            _descriptions[path] = description;
+        }
+        return description;
+    }
+
+    static WindowApp AppOfWindow(IntPtr h)
+    {
+        WindowApp app = new WindowApp { Owner = FactsOf(PidOf(h)) };
+        if (IsFrameHost(h))
+        {
+            uint hosted = HostedPid(h);
+            if (hosted != 0) app.Hosted = FactsOf(hosted);
+            app.Aumid = WindowAumid(h) ?? (app.Hosted != null ? app.Hosted.Aumid : null);
+            string title = TitleOf(h);
+            app.DisplayName = title.Length > 0 ? title : (app.Hosted != null ? app.Hosted.Name : app.Owner.Name);
+        }
+        else
+        {
+            app.Aumid = app.Owner.Aumid;
+            app.DisplayName = (app.Owner.Path != null ? DescriptionOf(app.Owner.Path) : null) ?? app.Owner.Name;
+        }
+        // An unidentified frame must not fall back to ApplicationFrameHost.exe: that
+        // identity would make one grant cover every UWP app.
+        app.Id = app.Aumid ?? (IsFrameHost(h) ? null : app.Owner.Path);
         return app;
+    }
+
+    static string AppIdOfWindow(IntPtr h) { return AppOfWindow(h).Id; }
+
+    static Dictionary<string, object> AppDict(WindowApp app, uint pid)
+    {
+        ProcessFacts code = app.Hosted ?? app.Owner;
+        Dictionary<string, object> d = new Dictionary<string, object>();
+        d["id"] = app.Id;
+        d["executablePath"] = code.Path;
+        d["aumid"] = app.Aumid;
+        d["name"] = code.Name;
+        d["displayName"] = app.DisplayName;
+        d["pid"] = (long)pid;
+        if (app.Hosted != null) d["hostedPid"] = (long)app.Hosted.Pid;
+        if (code.Started.HasValue) d["lastUsedDate"] = code.Started.Value.ToString("o");
+        if (app.Owner.Elevated || (app.Hosted != null && app.Hosted.Elevated)) d["elevated"] = true;
+        return d;
     }
 
     Dictionary<string, object> WindowDict(IntPtr h, uint pid, int z)
@@ -753,13 +921,32 @@ public class WindowsDriver : IPlatformDriver
         Dictionary<string, object> w = new Dictionary<string, object>();
         w["id"] = (long)h.ToInt64();
         w["title"] = TitleOf(h);
-        w["app"] = AppOf(pid);
+        w["app"] = AppDict(AppOfWindow(h), pid);
         w["bounds"] = RectDict(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
         w["zIndex"] = z;
         w["className"] = ClassOf(h);
+        if (IsCloaked(h)) w["cloaked"] = true;
         return w;
     }
 
+    const int DWMWA_CLOAKED = 14;
+
+    /// Cloaked windows are composed away by DWM: other virtual desktops, suspended or
+    /// closed UWP frames the shell keeps alive, and windows mid-animation.
+    static bool IsCloaked(IntPtr h)
+    {
+        int cloaked = 0;
+        try { return DwmGetWindowAttributeInt(h, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0; }
+        catch (EntryPointNotFoundException) { return false; }
+    }
+
+    static void AssertNotCloaked(IntPtr h)
+    {
+        if (IsCloaked(h))
+            throw new ToolError("window_cloaked", "window " + h.ToInt64() + " is hidden by the Windows shell (another virtual desktop, or a suspended app frame), so it cannot be observed or operated. Switch to its desktop or call list_windows again.");
+    }
+
+    /// Titled application windows the user can see: what list_windows and list_apps show.
     List<IntPtr> EnumerateWindows(bool visibleOnly)
     {
         List<IntPtr> list = new List<IntPtr>();
@@ -775,6 +962,24 @@ public class WindowsDriver : IPlatformDriver
             if (r.Right - r.Left < 80 || r.Bottom - r.Top < 60) return true;
             string title = TitleOf(h);
             if (title.Length == 0) return true;
+            if (IsCloaked(h)) return true;
+            list.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
+
+    /// Every visible, uncloaked top-level window in z-order (topmost first), titled or not.
+    /// Menus, tooltips and drop-downs are untitled, so z-order and transient-UI capture use this.
+    static List<IntPtr> ZOrder()
+    {
+        List<IntPtr> list = new List<IntPtr>();
+        EnumWindows(delegate(IntPtr h, IntPtr lp)
+        {
+            if (!IsWindowVisible(h) || IsIconic(h)) return true;
+            RECT r;
+            if (!GetWindowRect(h, out r) || r.Right - r.Left <= 0 || r.Bottom - r.Top <= 0) return true;
+            if (IsCloaked(h)) return true;
             list.Add(h);
             return true;
         }, IntPtr.Zero);
@@ -846,7 +1051,9 @@ public class WindowsDriver : IPlatformDriver
             "window2", "accessibility_tree", "multi_screenshot", "wgc_capture",
             "virtual_cursor", "audio_recording", "turn_interrupt", "app_approval",
             "screenshot_ids", "budgeted_capture", "uia", "wgc", "wasapi", "relative_coords", "hold_ms",
-            "app_icons", "window_geometry_guard", "bounded_screenshot" }) caps.Add(c);
+            "app_icons", "window_geometry_guard", "bounded_screenshot",
+            "hit_test", "focused_element", "find_element", "uia_cache", "tree_truncation", "window_identity",
+            "cloak_filter", "elevation_guard", "layout_keys", "launch_policy" }) caps.Add(c);
         d["capabilities"] = caps;
         return d;
     }
@@ -924,6 +1131,7 @@ public class WindowsDriver : IPlatformDriver
         AssertUnlocked();
         IntPtr h = ResolveWindow(p);
         AssertAppApproved(h);
+        AssertNotCloaked(h);
         bool changed = GetForegroundWindow() != h;
         Activate(h);
         Dictionary<string, object> d = new Dictionary<string, object>();
@@ -940,6 +1148,7 @@ public class WindowsDriver : IPlatformDriver
         AssertUnlocked();
         IntPtr h = ResolveWindow(p);
         AssertAppApproved(h);
+        AssertNotCloaked(h);
         if (IsIconic(h)) ShowWindow(h, 4); // SW_SHOWNOACTIVATE
         return new Dictionary<string, object> { { "dispatched", !IsIconic(h) } };
     }
@@ -955,10 +1164,37 @@ public class WindowsDriver : IPlatformDriver
             throw new ToolError("focus_failed", "could not bring window " + h.ToInt64() + " to the foreground, so the input was refused instead of landing in another window. " + DescribeForeground());
     }
 
+    /// The owned popup (usually a modal dialog) that keeps a disabled window from taking input.
+    static IntPtr BlockerOf(IntPtr h)
+    {
+        if (IsWindowEnabled(h)) return IntPtr.Zero;
+        IntPtr popup = GetLastActivePopup(h);
+        return popup != IntPtr.Zero && popup != h && IsWindowVisible(popup) ? popup : IntPtr.Zero;
+    }
+
+    static string DescribeBlocker(IntPtr h)
+    {
+        IntPtr popup = BlockerOf(h);
+        if (popup == IntPtr.Zero) return "a modal dialog may be blocking it";
+        string title = TitleOf(popup);
+        return "it is blocked by window " + popup.ToInt64() + " (class " + ClassOf(popup) + (title.Length > 0 ? ", title \"" + Trim(title, 60) + "\"" : "")
+            + "); operate that window instead";
+    }
+
+    /// Input into a process running above this helper's integrity level is silently
+    /// dropped by Windows (UIPI), so refuse it instead of reporting a phantom success.
+    static void AssertInputTarget(IntPtr h)
+    {
+        AssertNotCloaked(h);
+        WindowApp app = AppOfWindow(h);
+        if (app.Owner.Elevated || (app.Hosted != null && app.Hosted.Elevated))
+            throw new ToolError("target_elevated", "window " + h.ToInt64() + " belongs to " + app.Owner.Name + ", which runs as administrator or another user. Windows drops input sent from the non-elevated helper, so the action was refused. Ask the user to do this step.");
+    }
+
     static bool EnsureForeground(IntPtr h)
     {
         if (!IsWindow(h)) throw new ToolError("window_gone", "window " + h.ToInt64() + " no longer exists; call list_windows again");
-        if (!IsWindowEnabled(h)) throw new ToolError("window_disabled", "window " + h.ToInt64() + " is disabled (a modal dialog may be blocking it)");
+        if (!IsWindowEnabled(h)) throw new ToolError("window_disabled", "window " + h.ToInt64() + " is disabled: " + DescribeBlocker(h));
         if (IsIconic(h)) { ShowWindow(h, 9); System.Threading.Thread.Sleep(180); }
         if (GetForegroundWindow() == h) return true;
 
@@ -1000,8 +1236,7 @@ public class WindowsDriver : IPlatformDriver
         if (fg == IntPtr.Zero) return "No window currently holds the foreground.";
         uint pid;
         GetWindowThreadProcessId(fg, out pid);
-        string proc = "unknown";
-        try { proc = Process.GetProcessById((int)pid).ProcessName; } catch { }
+        string proc = ProcessNameOf(pid);
         string title = TitleOf(fg);
         string cls = ClassOf(fg);
         return "Foreground is held by " + proc + " (pid " + pid + ", class " + cls + (title.Length > 0 ? ", title \"" + Trim(title, 60) + "\"" : "") + "). Bring the target window forward yourself, or close/pause the utility that keeps stealing focus.";
@@ -1022,41 +1257,259 @@ public class WindowsDriver : IPlatformDriver
     public Dictionary<string, object> LaunchApp(Dictionary<string, object> p)
     {
         string app = Json.GetString(p, "app");
-        if (string.IsNullOrEmpty(app)) throw new ToolError("bad_request", "launch_app requires 'app'");
-        // Resolution order matches the API contract: an explicit .exe path first,
-        // then a packaged-app id (AUMID) through shell:AppsFolder, then a shell URI
-        // such as ms-settings:. A bare unknown string is tried verbatim last.
-        string resolved = app;
-        if (!File.Exists(app) && app.IndexOf('\\') < 0 && !app.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && app.IndexOf(':') < 0)
-            resolved = "shell:AppsFolder\\" + app;
-        ProcessStartInfo psi = new ProcessStartInfo();
-        psi.FileName = resolved;
-        psi.UseShellExecute = true;
-        List<object> args = Json.Get(p, "args") as List<object>;
-        if (args != null && args.Count > 0)
-        {
-            StringBuilder argLine = new StringBuilder();
-            for (int i = 0; i < args.Count; i++)
-            {
-                if (i > 0) argLine.Append(' ');
-                string a = Convert.ToString(args[i], System.Globalization.CultureInfo.InvariantCulture) ?? "";
-                // A quote or newline would let a caller smuggle extra arguments past the
-                // single quoting rule below, so refuse instead of guessing.
-                if (a.IndexOf('"') >= 0 || a.IndexOf('\n') >= 0 || a.IndexOf('\r') >= 0)
-                    throw new ToolError("bad_request", "launch_app argument " + i + " contains a quote or newline; pass a single plain argument");
-                if (a.Length == 0 || a.IndexOf(' ') >= 0 || a.IndexOf('\t') >= 0)
-                    argLine.Append('"').Append(a).Append('"');
-                else argLine.Append(a);
-            }
-            psi.Arguments = argLine.ToString();
-        }
-        Process proc = Process.Start(psi);
-        System.Threading.Thread.Sleep(900);
+        if (string.IsNullOrEmpty(app) || app.Trim().Length == 0) throw new ToolError("bad_request", "launch_app requires 'app'");
+        List<string> args = new List<string>();
+        List<object> rawArgs = Json.Get(p, "args") as List<object>;
+        if (rawArgs != null) foreach (object a in rawArgs) args.Add(Convert.ToString(a, System.Globalization.CultureInfo.InvariantCulture) ?? "");
+        LaunchPlan plan = PlanLaunch(app, args);
         Dictionary<string, object> d = new Dictionary<string, object>();
-        d["launched"] = true;
         d["app"] = app;
-        try { d["pid"] = (long)proc.Id; } catch { }
+        d["route"] = plan.Route;
+        d["target"] = plan.Target;
+        if (plan.Arguments.Length > 0) d["arguments"] = plan.Arguments;
+        // check_only lets the plugin refuse early and show the resolved target in the approval prompt.
+        if (Json.GetBool(p, "check_only", false)) { d["launched"] = false; return d; }
+        ProcessStartInfo psi = new ProcessStartInfo();
+        psi.FileName = plan.FileName;
+        psi.Arguments = plan.Arguments;
+        psi.UseShellExecute = true;
+        Process proc;
+        try { proc = Process.Start(psi); }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            throw new ToolError("launch_failed", "Windows could not start \"" + Trim(app, 160) + "\" (" + ex.Message + "). Pass the full .exe path or an app id from list_apps.");
+        }
+        System.Threading.Thread.Sleep(900);
+        d["launched"] = true;
+        try { if (proc != null) d["pid"] = (long)proc.Id; } catch { }
         return d;
+    }
+
+    // ---- launch policy ----
+    // lib/safety.js (assertLaunchAllowed) mirrors these rules. The helper applies them
+    // again so a raw cua request cannot start a shell, a script host or a console program.
+    sealed class LaunchPlan
+    {
+        public string FileName, Arguments = "", Route, Target;
+    }
+
+    static readonly HashSet<string> LaunchDeniedExe = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        // shells and terminals
+        "cmd", "powershell", "pwsh", "powershell_ise", "conhost", "openconsole", "windowsterminal", "wt", "wsl", "wslg", "bash",
+        "mintty", "git-bash", "git-cmd", "alacritty", "wezterm", "wezterm-gui", "conemu", "conemu64", "cmder", "putty", "kitty",
+        "mobaxterm", "xshell", "tabby", "hyper", "termius", "securecrt",
+        // hosts that run the script or file passed to them
+        "mshta", "wscript", "cscript", "python", "pythonw", "pyw", "javaw", "rubyw", "wish", "electron",
+        // loaders for DLLs, installers, control panel items and help scripts
+        "rundll32", "regsvr32", "msiexec", "control", "mmc", "hh", "msdt", "cmstp", "presentationhost", "infdefaultinstall", "dfsvc",
+        // administration tools and launchers of other programs
+        "regedit", "regedt32", "taskmgr", "msconfig", "eventvwr", "compmgmtlauncher", "fodhelper", "computerdefaults", "sdclt", "slui", "runas",
+    };
+    static readonly string[] LaunchDeniedPrefixes = { "autohotkey", "autoit3" };
+    /// Tokens of an AppUserModelID that name a shell, terminal, Linux distribution, script host or system tool.
+    static readonly HashSet<string> LaunchDeniedAppTokens = new HashSet<string>(StringComparer.Ordinal) {
+        "windowsterminal", "powershell", "windowspowershell", "pwsh", "cmd", "conhost", "openconsole", "wsl", "ubuntu", "debian",
+        "kali", "kali-linux", "opensuse", "suse", "fedora", "alpine", "archlinux", "oraclelinux", "python", "pythonw", "rundialog",
+        "controlpanel", "administrativetools", "regedit", "taskmgr", "taskmanager", "mmc", "msconfig", "mshta", "wscript", "cscript",
+        "autohotkey", "autoit3", "git-bash", "mintty", "putty", "mobaxterm", "xshell", "tabby", "alacritty", "wezterm", "conemu",
+        "cmder", "autogenerated",
+    };
+    static readonly HashSet<string> LaunchSchemes = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "http", "https", "mailto", "ms-settings" };
+
+    static ToolError LaunchDenied(string app, string why)
+    {
+        return new ToolError("launch_denied", "Computer Use will not launch \"" + Trim(app, 160) + "\": " + why);
+    }
+
+    static bool IsDeniedExe(string stem)
+    {
+        if (LaunchDeniedExe.Contains(stem) || stem.IndexOf("terminal", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        foreach (string prefix in LaunchDeniedPrefixes)
+            if (stem.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    static string DeniedAppToken(string aumid)
+    {
+        foreach (string token in System.Text.RegularExpressions.Regex.Split(aumid.ToLowerInvariant(), "[^a-z0-9-]+"))
+            if (token.Length > 0 && (LaunchDeniedAppTokens.Contains(token) || token.IndexOf("terminal", StringComparison.Ordinal) >= 0)) return token;
+        return null;
+    }
+
+    static bool IsAbsoluteLocal(string path)
+    {
+        return System.Text.RegularExpressions.Regex.IsMatch(path, "^[A-Za-z]:[\\\\/]");
+    }
+
+    /// IMAGE_OPTIONAL_HEADER.Subsystem: 2 is a windowed program, 3 a console program.
+    static int PeSubsystem(string path)
+    {
+        try
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (BinaryReader br = new BinaryReader(fs))
+            {
+                if (fs.Length < 0x40 || br.ReadUInt16() != 0x5A4D) return -1; // MZ
+                fs.Position = 0x3C;
+                int peOffset = br.ReadInt32();
+                if (peOffset <= 0 || peOffset + 24 + 70 > fs.Length) return -1;
+                fs.Position = peOffset;
+                if (br.ReadUInt32() != 0x00004550) return -1; // PE\0\0
+                fs.Position = peOffset + 24 + 68; // the same offset in PE32 and PE32+
+                return br.ReadUInt16();
+            }
+        }
+        catch (Exception) { return -1; } // unreadable, for example an app execution alias
+    }
+
+    [DllImport("shell32.dll")]
+    static extern int SHGetKnownFolderPath([MarshalAs(UnmanagedType.LPStruct)] Guid rfid, uint flags, IntPtr token, out IntPtr path);
+
+    static string KnownFolder(Guid id)
+    {
+        IntPtr buffer;
+        if (SHGetKnownFolderPath(id, 0, IntPtr.Zero, out buffer) != 0) return null;
+        try { return Marshal.PtrToStringUni(buffer); }
+        finally { Marshal.FreeCoTaskMem(buffer); }
+    }
+
+    /// A program name through App Paths, then the system folders, then absolute PATH entries.
+    /// The helper's working directory is never searched.
+    static string ResolveProgram(string name)
+    {
+        string file = name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name : name + ".exe";
+        // Both registry views: 32-bit installers such as Edge register under WOW6432Node.
+        KeyValuePair<Microsoft.Win32.RegistryHive, Microsoft.Win32.RegistryView>[] hives = {
+            new KeyValuePair<Microsoft.Win32.RegistryHive, Microsoft.Win32.RegistryView>(Microsoft.Win32.RegistryHive.CurrentUser, Microsoft.Win32.RegistryView.Default),
+            new KeyValuePair<Microsoft.Win32.RegistryHive, Microsoft.Win32.RegistryView>(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64),
+            new KeyValuePair<Microsoft.Win32.RegistryHive, Microsoft.Win32.RegistryView>(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry32),
+        };
+        foreach (KeyValuePair<Microsoft.Win32.RegistryHive, Microsoft.Win32.RegistryView> hive in hives)
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey root = Microsoft.Win32.RegistryKey.OpenBaseKey(hive.Key, hive.Value))
+                using (Microsoft.Win32.RegistryKey key = root.OpenSubKey("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + file))
+                {
+                    string value = key == null ? null : key.GetValue(null) as string;
+                    if (string.IsNullOrEmpty(value)) continue;
+                    string path = Environment.ExpandEnvironmentVariables(value.Trim().Trim('"'));
+                    if (IsAbsoluteLocal(path) && File.Exists(path)) return path;
+                }
+            }
+            catch (Exception) { } // an unreadable App Paths entry: keep searching
+        }
+        List<string> dirs = new List<string> { Environment.SystemDirectory, Environment.GetFolderPath(Environment.SpecialFolder.Windows) };
+        foreach (string entry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+        {
+            string dir = Environment.ExpandEnvironmentVariables(entry.Trim().Trim('"'));
+            if (IsAbsoluteLocal(dir)) dirs.Add(dir);
+        }
+        foreach (string dir in dirs)
+        {
+            try
+            {
+                string candidate = Path.Combine(dir, file);
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch (Exception) { } // a malformed PATH entry
+        }
+        return null;
+    }
+
+    static string ArgLine(List<string> args)
+    {
+        StringBuilder line = new StringBuilder();
+        for (int i = 0; i < args.Count; i++)
+        {
+            string a = args[i];
+            // A quote or line break would let a caller smuggle extra arguments past the
+            // quoting rule below, so refuse instead of guessing.
+            foreach (char c in a)
+                if (c == '"' || char.IsControl(c))
+                    throw new ToolError("bad_request", "launch_app argument " + i + " contains a quote or control character; pass a single plain argument");
+            if (i > 0) line.Append(' ');
+            if (a.Length > 0 && a.IndexOfAny(new char[] { ' ', '\t', ',', ';' }) < 0) { line.Append(a); continue; }
+            // Backslashes before the closing quote must be doubled or they escape it.
+            int trailing = 0;
+            while (trailing < a.Length && a[a.Length - 1 - trailing] == '\\') trailing++;
+            line.Append('"').Append(a).Append('\\', trailing).Append('"');
+        }
+        return line.ToString();
+    }
+
+    static LaunchPlan PlanLaunch(string app, List<string> args)
+    {
+        string raw = app.Trim();
+        foreach (char c in raw)
+            if (c == '"' || char.IsControl(c)) throw new ToolError("bad_request", "launch_app 'app' contains a quote or control character");
+        string expanded = Environment.ExpandEnvironmentVariables(raw);
+        System.Text.RegularExpressions.Match scheme = System.Text.RegularExpressions.Regex.Match(expanded, "^([A-Za-z][A-Za-z0-9+.-]+):");
+        if (scheme.Success)
+        {
+            if (!LaunchSchemes.Contains(scheme.Groups[1].Value))
+                throw LaunchDenied(raw, "only http, https, mailto and ms-settings links can be opened. Launch apps by .exe path, program name or an app id from list_apps.");
+            if (args.Count > 0) throw new ToolError("bad_request", "a link takes no args");
+            return new LaunchPlan { FileName = expanded, Route = "uri", Target = expanded };
+        }
+        System.Text.RegularExpressions.Match known = System.Text.RegularExpressions.Regex.Match(expanded, "^\\{([0-9A-Fa-f-]{36})\\}\\\\(.+)$");
+        if (known.Success)
+        {
+            // A Start menu id of the form {KNOWNFOLDERID}\relative\path: check the file it names.
+            Guid folderId;
+            try { folderId = new Guid(known.Groups[1].Value); }
+            catch (FormatException) { throw new ToolError("bad_request", "\"" + raw + "\" is not a valid app id"); }
+            string folder = KnownFolder(folderId);
+            if (folder == null) throw new ToolError("launch_target_not_found", "\"" + raw + "\" names an unknown folder");
+            expanded = Path.Combine(folder, known.Groups[2].Value);
+        }
+        if (expanded.IndexOf('\\') >= 0 || expanded.IndexOf('/') >= 0)
+        {
+            if (expanded.StartsWith("\\\\") || expanded.StartsWith("//")) throw LaunchDenied(raw, "network and device paths cannot be launched");
+            if (!IsAbsoluteLocal(expanded)) throw new ToolError("bad_request", "pass an absolute path such as C:\\Program Files\\App\\app.exe");
+            string full;
+            try { full = Path.GetFullPath(expanded); }
+            catch (Exception) { throw new ToolError("bad_request", "\"" + raw + "\" is not a valid path"); }
+            if (Directory.Exists(full))
+            {
+                if (args.Count > 0) throw new ToolError("bad_request", "a folder takes no args");
+                return new LaunchPlan {
+                    FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"),
+                    Arguments = ArgLine(new List<string> { full }), Route = "folder", Target = full
+                };
+            }
+            if (!File.Exists(full)) throw new ToolError("launch_target_not_found", "\"" + raw + "\" does not exist");
+            return ExePlan(raw, full, args);
+        }
+        if (expanded.IndexOf('!') > 0) return AumidPlan(raw, expanded, args);
+        string program = ResolveProgram(expanded);
+        if (program != null) return ExePlan(raw, program, args);
+        if (expanded.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            throw new ToolError("launch_target_not_found", "cannot find " + expanded + " in App Paths or PATH; pass its full path or an app id from list_apps");
+        return AumidPlan(raw, expanded, args);
+    }
+
+    static LaunchPlan ExePlan(string raw, string full, List<string> args)
+    {
+        if (!full.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            throw LaunchDenied(raw, "only .exe programs can be launched. To open a document, launch its program with the document path in args.");
+        string stem = Path.GetFileNameWithoutExtension(full);
+        if (IsDeniedExe(stem)) throw LaunchDenied(raw, stem + ".exe runs commands, scripts or system administration tools");
+        int subsystem = PeSubsystem(full);
+        if (subsystem == 3) throw LaunchDenied(raw, "it is a console program; Computer Use only starts windowed apps");
+        if (subsystem != 2) throw LaunchDenied(raw, "it is not a readable Windows GUI program (launch packaged apps by their app id from list_apps)");
+        if (string.Equals(stem, "explorer", StringComparison.OrdinalIgnoreCase)
+            && (args.Count > 1 || (args.Count == 1 && !(IsAbsoluteLocal(args[0]) && Directory.Exists(args[0])))))
+            throw LaunchDenied(raw, "explorer.exe can only open an existing folder here");
+        return new LaunchPlan { FileName = full, Arguments = ArgLine(args), Route = "exe", Target = full };
+    }
+
+    static LaunchPlan AumidPlan(string raw, string aumid, List<string> args)
+    {
+        if (args.Count > 0) throw new ToolError("bad_request", "an app id launch takes no args; launch the .exe path to pass arguments");
+        string token = DeniedAppToken(aumid);
+        if (token != null) throw LaunchDenied(raw, "\"" + token + "\" names a shell, terminal, script host or system tool (launch an app by its .exe path instead)");
+        return new LaunchPlan { FileName = "shell:AppsFolder\\" + aumid, Route = "aumid", Target = aumid };
     }
 
     IntPtr ResolveWindow(Dictionary<string, object> p)
@@ -1069,7 +1522,7 @@ public class WindowsDriver : IPlatformDriver
         if (!IsWindow(h)) throw new ToolError("window_gone", "window " + id + " no longer exists; call list_windows again");
         long expectedPid = Json.GetLong(p, "expectedPid", 0);
         string expectedApp = Json.GetString(p, "expectedAppId");
-        if ((expectedPid > 0 && PidOf(h) != expectedPid) || (expectedApp != null && !string.Equals(expectedApp, AppIdOf(PidOf(h)), StringComparison.OrdinalIgnoreCase)))
+        if ((expectedPid > 0 && PidOf(h) != expectedPid) || (expectedApp != null && !string.Equals(expectedApp, AppIdOfWindow(h), StringComparison.OrdinalIgnoreCase)))
             throw new ToolError("WINDOW_CHANGED", "the window owner changed; choose the window again");
         return h;
     }
@@ -1105,6 +1558,7 @@ public class WindowsDriver : IPlatformDriver
         AssertUnlocked();
         IntPtr h = ResolveWindow(p);
         AssertAppApproved(h);
+        AssertNotCloaked(h);
         bool includeText = Json.GetBool(p, "include_text", false);
         bool includeShot = Json.GetBool(p, "include_screenshot", false);
         long maxElements = Json.GetLong(p, "maxElements", 260);
@@ -1117,6 +1571,8 @@ public class WindowsDriver : IPlatformDriver
         RECT client = geometry.Client;
         result["clientBounds"] = RectDict(client.Left, client.Top, client.Right - client.Left, client.Bottom - client.Top);
         result["dpiScale"] = geometry.Dpi / 96.0;
+        IntPtr blocker = BlockerOf(h);
+        if (blocker != IntPtr.Zero) result["blockedBy"] = WindowDict(blocker, PidOf(blocker), 0);
 
         // Codex parity: accessibility is null unless include_text was asked for.
         result["accessibility"] = includeText ? (object)BuildAccessibility(h, maxElements, ttl, p) : null;
@@ -1147,18 +1603,25 @@ public class WindowsDriver : IPlatformDriver
         try { root = AutomationElement.FromHandle(h); }
         catch (Exception ex) { throw new ToolError("uia_unavailable", "UI Automation cannot read this window: " + ex.Message); }
 
-        string focused = null;
-        Walk(root, 0, maxElements, snap, tree, ref index, h, ref focused);
+        WalkState walk = new WalkState { MaxElements = maxElements };
+        Walk(root, 0, snap, tree, ref index, walk);
 
         if (index == 0)
         {
             // Electron/Canvas apps may not expose a tree until accessibility is requested;
             // retry once after a short delay.
             System.Threading.Thread.Sleep(180);
-            try { root = AutomationElement.FromHandle(h); } catch { }
+            try { root = AutomationElement.FromHandle(h); }
+            catch (Exception) { root = null; } // the window may close between reads; an empty tree is the answer then
             snap.RuntimeIds.Clear();
-            Walk(root, 0, maxElements, snap, tree, ref index, h, ref focused);
+            walk = new WalkState { MaxElements = maxElements };
+            Walk(root, 0, snap, tree, ref index, walk);
         }
+        snap.Truncated = walk.ElementLimitHit || walk.DepthLimitHit;
+        if (walk.ElementLimitHit)
+            tree.Append("[Tree truncated: the ").Append(maxElements).Append("-element limit was reached. Read again with a larger maxElements, or use find_element to search the whole window.]\n");
+        else if (walk.DepthLimitHit)
+            tree.Append("[Tree truncated: deeper elements exist beyond max_depth ").Append(snap.MaxDepth).Append(". Read again with a larger max_depth, or use find_element.]\n");
 
         lock (_sync) { _snapshots[snap.WindowId] = snap; }
 
@@ -1167,54 +1630,157 @@ public class WindowsDriver : IPlatformDriver
         state["elementCount"] = (long)index;
         state["elements"] = snap.Summary;
         state["hasUnreadableElements"] = snap.HasUnreadableElements;
+        state["truncated"] = snap.Truncated;
 
-        // Structured context Codex exposes beside the tree. Each is best-effort:
-        // an app that does not implement the pattern simply omits the field.
+        // Structured context Codex exposes beside the tree, from the facts the walk
+        // already cached. Only the text reads below cross into the target process.
         try
         {
             List<object> selectedLines = new List<object>();
-            foreach (AutomationElement element in snap.Elements.Values)
+            foreach (KeyValuePair<long, ElementFacts> entry in snap.Facts)
             {
+                ElementFacts facts = entry.Value;
+                if (facts.Password) continue;
+                if (selectedLines.Count < 20 && facts.Selected == true)
+                    selectedLines.Add(facts.Name + " (" + facts.Role + ")");
+                bool document = facts.Role == "Document" && !state.ContainsKey("document_text");
+                if (!facts.Text || !(facts.Focused || document)) continue;
                 try
                 {
                     Budget.Check();
-                    AutomationElement.AutomationElementInformation info = element.Current;
-                    if (info.IsPassword) continue;
                     object tp;
-                    if ((info.HasKeyboardFocus || (info.ControlType == ControlType.Document && !state.ContainsKey("document_text")))
-                        && element.TryGetCurrentPattern(TextPattern.Pattern, out tp))
+                    if (!snap.Elements[entry.Key].TryGetCurrentPattern(TextPattern.Pattern, out tp)) continue;
+                    TextPattern text = (TextPattern)tp;
+                    if (document) state["document_text"] = text.DocumentRange.GetText(8000);
+                    if (facts.Focused)
                     {
-                        TextPattern text = (TextPattern)tp;
-                        if (info.ControlType == ControlType.Document) state["document_text"] = text.DocumentRange.GetText(8000);
-                        if (info.HasKeyboardFocus)
-                        {
-                            System.Windows.Automation.Text.TextPatternRange[] ranges = text.GetSelection();
-                            if (ranges != null && ranges.Length > 0) state["selected_text"] = ranges[0].GetText(4000);
-                        }
+                        System.Windows.Automation.Text.TextPatternRange[] ranges = text.GetSelection();
+                        if (ranges != null && ranges.Length > 0) state["selected_text"] = ranges[0].GetText(4000);
                     }
-                    object sp;
-                    if (selectedLines.Count < 20 && element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out sp) && ((SelectionItemPattern)sp).Current.IsSelected)
-                        selectedLines.Add(SafeString(info.Name) + " (" + SafeRole(info) + ")");
                 }
                 catch (ToolError) { throw; }
-                catch { }
+                catch (Exception) { } // the element vanished or refused the text read; the optional field is omitted
             }
             if (selectedLines.Count > 0) state["selected_elements"] = selectedLines;
         }
         catch (ToolError) { throw; }
-        catch { }
         state["snapshotAt"] = snap.At.ToString("o");
         state["ttlMs"] = (long)ttlMs;
-        if (focused != null) state["focused_element"] = focused;
+        if (walk.Focused != null) state["focused_element"] = walk.Focused;
         return state;
     }
 
-    void Walk(AutomationElement el, int depth, long maxElements, Snapshot snap, StringBuilder sb, ref int index, IntPtr hwnd, ref string focused)
+    /// Properties fetched with every child list, so one FindAll round trip replaces
+    /// the dozen per-element property and pattern queries of a live walk.
+    static readonly AutomationProperty[] WalkProperties = {
+        AutomationElement.NameProperty, AutomationElement.ControlTypeProperty, AutomationElement.BoundingRectangleProperty,
+        AutomationElement.IsOffscreenProperty, AutomationElement.HasKeyboardFocusProperty, AutomationElement.IsPasswordProperty,
+        AutomationElement.AutomationIdProperty, AutomationElement.RuntimeIdProperty, AutomationElement.ProcessIdProperty,
+        AutomationElement.IsEnabledProperty, ValuePattern.ValueProperty, ValuePattern.IsReadOnlyProperty,
+        SelectionItemPattern.IsSelectedProperty, AutomationElement.NativeWindowHandleProperty,
+    };
+
+    /// Pattern availability in the order the tree lists actions, then the rest for details.
+    static readonly KeyValuePair<AutomationProperty, AutomationPattern>[] PatternAvailability = {
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsInvokePatternAvailableProperty, InvokePattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsTogglePatternAvailableProperty, TogglePattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsSelectionItemPatternAvailableProperty, SelectionItemPattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsExpandCollapsePatternAvailableProperty, ExpandCollapsePattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsScrollPatternAvailableProperty, ScrollPattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsValuePatternAvailableProperty, ValuePattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsTextPatternAvailableProperty, TextPattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsRangeValuePatternAvailableProperty, RangeValuePattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsSelectionPatternAvailableProperty, SelectionPattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsScrollItemPatternAvailableProperty, ScrollItemPattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsGridPatternAvailableProperty, GridPattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsGridItemPatternAvailableProperty, GridItemPattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsTablePatternAvailableProperty, TablePattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsTableItemPatternAvailableProperty, TableItemPattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsWindowPatternAvailableProperty, WindowPattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsTransformPatternAvailableProperty, TransformPattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsDockPatternAvailableProperty, DockPattern.Pattern),
+        new KeyValuePair<AutomationProperty, AutomationPattern>(AutomationElement.IsMultipleViewPatternAvailableProperty, MultipleViewPattern.Pattern),
+    };
+
+    static CacheRequest _walkCache;
+
+    /// The default TreeFilter (control view) matches what an uncached FindAll returns.
+    static CacheRequest WalkCache()
+    {
+        if (_walkCache != null) return _walkCache;
+        CacheRequest request = new CacheRequest();
+        request.AutomationElementMode = AutomationElementMode.Full; // keep live references for later actions
+        foreach (AutomationProperty property in WalkProperties) request.Add(property);
+        foreach (KeyValuePair<AutomationProperty, AutomationPattern> pair in PatternAvailability) request.Add(pair.Key);
+        _walkCache = request;
+        return request;
+    }
+
+    /// What one observation learned about an element, read from the UIA cache.
+    sealed class ElementFacts
+    {
+        public string Name = "", Role = "Unknown", AutomationId = "", Value;
+        public bool Focused, Password, Enabled = true, ValueReadOnly, Text;
+        public bool? Selected;
+        public System.Windows.Rect Bounds = System.Windows.Rect.Empty;
+        public int ProcessId;
+        public List<string> Actions = new List<string>();
+        public List<string> Patterns = new List<string>();
+    }
+
+    sealed class WalkState
+    {
+        public long MaxElements;
+        public bool ElementLimitHit, DepthLimitHit;
+        public int DepthProbes;
+        public int TextReads;
+        public string Focused;
+    }
+
+    static object Cached(AutomationElement element, AutomationProperty property)
+    {
+        object value = element.GetCachedPropertyValue(property);
+        return value == AutomationElement.NotSupported ? null : value;
+    }
+
+    static ElementFacts FactsFromCache(AutomationElement element)
+    {
+        ElementFacts facts = new ElementFacts();
+        ControlType type = Cached(element, AutomationElement.ControlTypeProperty) as ControlType;
+        if (type != null) facts.Role = type.ProgrammaticName.Replace("ControlType.", "");
+        facts.Name = SafeString(Cached(element, AutomationElement.NameProperty) as string);
+        facts.AutomationId = SafeString(Cached(element, AutomationElement.AutomationIdProperty) as string);
+        facts.Focused = Cached(element, AutomationElement.HasKeyboardFocusProperty) as bool? == true;
+        facts.Password = Cached(element, AutomationElement.IsPasswordProperty) as bool? == true;
+        facts.Enabled = Cached(element, AutomationElement.IsEnabledProperty) as bool? != false;
+        object bounds = Cached(element, AutomationElement.BoundingRectangleProperty);
+        if (bounds is System.Windows.Rect) facts.Bounds = (System.Windows.Rect)bounds;
+        object pid = Cached(element, AutomationElement.ProcessIdProperty);
+        if (pid is int) facts.ProcessId = (int)pid;
+        bool[] available = new bool[PatternAvailability.Length];
+        for (int i = 0; i < PatternAvailability.Length; i++)
+        {
+            available[i] = Cached(element, PatternAvailability[i].Key) as bool? == true;
+            if (available[i]) facts.Patterns.Add(PatternAvailability[i].Value.ProgrammaticName);
+        }
+        string[] actionNames = { "Invoke", "Toggle", "Select", "ExpandCollapse", "Scroll", "SetValue" };
+        for (int i = 0; i < actionNames.Length; i++) if (available[i]) facts.Actions.Add(actionNames[i]);
+        facts.Text = available[6];
+        if (available[2]) facts.Selected = Cached(element, SelectionItemPattern.IsSelectedProperty) as bool? == true;
+        if (available[5])
+        {
+            facts.ValueReadOnly = Cached(element, ValuePattern.IsReadOnlyProperty) as bool? == true;
+            facts.Value = facts.Password ? null : Cached(element, ValuePattern.ValueProperty) as string;
+        }
+        return facts;
+    }
+
+    void Walk(AutomationElement el, int depth, Snapshot snap, StringBuilder sb, ref int index, WalkState walk)
     {
         if (el == null) return;
         AutomationElementCollection kids;
-        try { kids = el.FindAll(TreeScope.Children, Condition.TrueCondition); }
-        catch
+        try { using (WalkCache().Activate()) kids = el.FindAll(TreeScope.Children, Condition.TrueCondition); }
+        catch (Exception)
         {
             snap.HasUnreadableElements = true;
             if (sb.Length > 0 && sb[sb.Length - 1] == '\n') sb.Insert(sb.Length - 1, " [unreadable children]");
@@ -1224,34 +1790,33 @@ public class WindowsDriver : IPlatformDriver
         for (int i = 0; i < kids.Count; i++)
         {
             Budget.Check();
-            if (index >= maxElements) return;
+            if (index >= walk.MaxElements) { walk.ElementLimitHit = true; return; }
             AutomationElement k;
-            try { k = kids[i]; } catch { snap.HasUnreadableElements = true; continue; }
-            AutomationElement.AutomationElementInformation info;
-            bool offscreen;
-            try { info = k.Current; offscreen = info.IsOffscreen; } catch { snap.HasUnreadableElements = true; continue; }
-            if (offscreen) continue;
+            ElementFacts facts;
             try
             {
-
-            int[] runtime = k.GetRuntimeId();
+                k = kids[i];
+                if (Cached(k, AutomationElement.IsOffscreenProperty) as bool? == true) continue;
+                facts = FactsFromCache(k);
+            }
+            catch (Exception) { snap.HasUnreadableElements = true; continue; } // the element vanished during the read
+            int[] runtime = Cached(k, AutomationElement.RuntimeIdProperty) as int[];
             if (runtime != null && !snap.RuntimeIds.Add(string.Join(".", runtime))) continue;
             long idx = index++;
             snap.Elements[idx] = k;
+            snap.Facts[idx] = facts;
+            if (runtime != null) snap.IndexByRuntime[string.Join(".", runtime)] = idx;
 
-            string role = SafeRole(info);
-            string name = SafeString(info.Name);
-            System.Windows.Rect rect = System.Windows.Rect.Empty;
-            try { rect = info.BoundingRectangle; } catch { }
+            System.Windows.Rect rect = facts.Bounds;
             bool hasRect = !rect.IsEmpty && rect.Width > 0 && rect.Height > 0;
 
             Dictionary<string, object> summary = new Dictionary<string, object>();
             summary["index"] = idx;
-            summary["role"] = role;
-            summary["name"] = name;
+            summary["role"] = facts.Role;
+            summary["name"] = facts.Name;
             summary["depth"] = depth;
-            summary["focused"] = info.HasKeyboardFocus;
-            if (snap.Details) summary["automationId"] = SafeString(info.AutomationId);
+            summary["focused"] = facts.Focused;
+            if (snap.Details) summary["automationId"] = facts.AutomationId;
             if (hasRect)
             {
                 summary["x"] = (int)rect.X;
@@ -1261,62 +1826,46 @@ public class WindowsDriver : IPlatformDriver
             }
             snap.Summary.Add(summary);
 
-            sb.Append('[').Append(idx).Append("] ").Append(role);
-            if (name.Length > 0) sb.Append(" \"").Append(Trim(name, 120)).Append('"');
+            sb.Append('[').Append(idx).Append("] ").Append(facts.Role);
+            if (facts.Name.Length > 0) sb.Append(" \"").Append(Trim(facts.Name, 120)).Append('"');
             if (hasRect) sb.Append(" @").Append((int)rect.X).Append(',').Append((int)rect.Y).Append(' ').Append((int)rect.Width).Append('x').Append((int)rect.Height);
 
-            List<string> actions = ActionsOf(k);
-            summary["actions"] = actions;
-            if (snap.Details)
+            summary["actions"] = facts.Actions;
+            if (snap.Details) summary["patterns"] = facts.Patterns;
+            if (facts.Actions.Count > 0) sb.Append(" [").Append(string.Join(",", facts.Actions.ToArray())).Append(']');
+            if (facts.Selected.HasValue) summary["selected"] = facts.Selected.Value;
+            if (!facts.Password && facts.Actions.Contains("SetValue"))
             {
-                List<string> patterns = new List<string>();
-                foreach (AutomationPattern pattern in k.GetSupportedPatterns()) patterns.Add(pattern.ProgrammaticName);
-                summary["patterns"] = patterns;
+                summary["valueWritable"] = !facts.ValueReadOnly;
+                if (!string.IsNullOrEmpty(facts.Value)) sb.Append(" value=\"").Append(Trim(SafeString(facts.Value), 90)).Append('"');
             }
-            if (actions.Count > 0) sb.Append(" [").Append(string.Join(",", actions.ToArray())).Append(']');
-
-            StringBuilder val = new StringBuilder();
-            try
+            else if (!facts.Password && facts.Text && walk.TextReads < 64)
             {
-                object vp;
-                object sp;
-                if (k.TryGetCurrentPattern(SelectionItemPattern.Pattern, out sp))
-                    summary["selected"] = ((SelectionItemPattern)sp).Current.IsSelected;
-                if (!info.IsPassword && k.TryGetCurrentPattern(ValuePattern.Pattern, out vp))
-                {
-                    summary["valueWritable"] = !((ValuePattern)vp).Current.IsReadOnly;
-                    string v = ((ValuePattern)vp).Current.Value;
-                    if (!string.IsNullOrEmpty(v)) val.Append(" value=\"").Append(Trim(v, 90)).Append('"');
-                }
-                else if (!info.IsPassword)
+                walk.TextReads++;
+                try
                 {
                     object tp;
                     if (k.TryGetCurrentPattern(TextPattern.Pattern, out tp))
                     {
                         string t = ((TextPattern)tp).DocumentRange.GetText(120);
-                        if (!string.IsNullOrEmpty(t)) val.Append(" text=\"").Append(Trim(t.Replace("\r", " ").Replace("\n", " "), 90)).Append('"');
+                        if (!string.IsNullOrEmpty(t)) sb.Append(" text=\"").Append(Trim(SafeString(t), 90)).Append('"');
                     }
                 }
+                catch (Exception) { } // the text provider refused the read; the row keeps its other facts
             }
-            catch { }
-            sb.Append(val.ToString());
-
-            try { if (info.HasKeyboardFocus && focused == null) focused = "[" + idx + "] " + role + " \"" + name + "\""; }
-            catch { }
+            if (facts.Focused && walk.Focused == null) walk.Focused = "[" + idx + "] " + facts.Role + " \"" + facts.Name + "\"";
 
             sb.Append('\n');
-            if (depth + 1 < snap.MaxDepth && (snap.IncludeMenus || (role != "Menu" && role != "MenuBar")))
-                Walk(k, depth + 1, maxElements, snap, sb, ref index, hwnd, ref focused);
+            bool descend = snap.IncludeMenus || (facts.Role != "Menu" && facts.Role != "MenuBar");
+            if (!descend) continue;
+            if (depth + 1 < snap.MaxDepth) Walk(k, depth + 1, snap, sb, ref index, walk);
+            else if (!walk.DepthLimitHit && walk.DepthProbes < 16)
+            {
+                walk.DepthProbes++;
+                try { walk.DepthLimitHit = k.FindFirst(TreeScope.Children, Condition.TrueCondition) != null; }
+                catch (Exception) { walk.DepthProbes = 16; } // stop probing an unreadable subtree
             }
-            catch (ToolError) { throw; }
-            catch (Exception) { snap.HasUnreadableElements = true; }
         }
-    }
-
-    static string SafeRole(AutomationElement.AutomationElementInformation info)
-    {
-        try { return info.ControlType.ProgrammaticName.Replace("ControlType.", ""); }
-        catch { return "Unknown"; }
     }
 
     static long ToLong(object v) { try { return Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture); } catch { return 0L; } }
@@ -1325,19 +1874,6 @@ public class WindowsDriver : IPlatformDriver
     static string SafeString(string s) { return s == null ? "" : s.Replace("\r", " ").Replace("\n", " ").Trim(); }
 
     static string Trim(string s, int max) { return s.Length <= max ? s : s.Substring(0, max) + "…"; }
-
-    static List<string> ActionsOf(AutomationElement el)
-    {
-        List<string> a = new List<string>();
-        object pattern;
-        try { if (el.TryGetCurrentPattern(InvokePattern.Pattern, out pattern)) a.Add("Invoke"); } catch { }
-        try { if (el.TryGetCurrentPattern(TogglePattern.Pattern, out pattern)) a.Add("Toggle"); } catch { }
-        try { if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern)) a.Add("Select"); } catch { }
-        try { if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pattern)) a.Add("ExpandCollapse"); } catch { }
-        try { if (el.TryGetCurrentPattern(ScrollPattern.Pattern, out pattern)) a.Add("Scroll"); } catch { }
-        try { if (el.TryGetCurrentPattern(ValuePattern.Pattern, out pattern)) a.Add("SetValue"); } catch { }
-        return a;
-    }
 
     /// Every top-level window that belongs to the same "visual state" as the
     /// target: the window itself plus owned/transient popups (menus, tooltips,
@@ -1348,13 +1884,11 @@ public class WindowsDriver : IPlatformDriver
         uint targetPid;
         GetWindowThreadProcessId(target, out targetPid);
         List<IntPtr> result = new List<IntPtr>();
-        List<IntPtr> all = EnumerateWindows(false);
-        for (int i = 0; i < all.Count; i++)
+        // Context menus (#32768), tooltips and drop-downs have no title, so walk the full
+        // z-order instead of the titled application windows.
+        foreach (IntPtr h in ZOrder())
         {
-            IntPtr h = all[i];
             if (h == target) continue;
-            if (!IsWindowVisible(h)) continue;
-            if (IsIconic(h)) continue;
             uint pid;
             GetWindowThreadProcessId(h, out pid);
             if (pid != targetPid) continue;
@@ -1362,9 +1896,11 @@ public class WindowsDriver : IPlatformDriver
             bool popup = (GetWindowLong(h, GWL_STYLE) & WS_POPUP) != 0;
             if (!owned && !popup) continue;
             RECT r = BoundsOf(h);
+            if (r.Right - r.Left < 4 || r.Bottom - r.Top < 4) continue;
             bool intersects = r.Left < main.Right && r.Right > main.Left && r.Top < main.Bottom && r.Bottom > main.Top;
             if (!intersects) continue;
             result.Add(h);
+            if (result.Count >= 8) break; // bound the capture cost of popup-heavy apps
         }
         return result;
     }
@@ -1376,7 +1912,7 @@ public class WindowsDriver : IPlatformDriver
         if (!IsWindowVisible(h))
             throw new ToolError("window_not_visible", "window " + h.ToInt64() + " is not visible; activate it before observing.");
 
-        List<IntPtr> order = EnumerateWindows(true); // z-order, topmost first
+        List<IntPtr> order = ZOrder(); // topmost first, including untitled popups
         List<object> shots = new List<object>();
         List<IntPtr> targets = new List<IntPtr>();
         targets.Add(h);
@@ -1512,30 +2048,12 @@ public class WindowsDriver : IPlatformDriver
             if (bitmap == null)
             {
                 stages["backend"] = "PrintWindow";
-                bitmap = new Bitmap(frameWidth, frameHeight, PixelFormat.Format24bppRgb);
-                using (Graphics graphics = Graphics.FromImage(bitmap))
-                {
-                    IntPtr dc = graphics.GetHdc();
-                    try { printed = PrintWindow(h, dc, 2); }
-                    finally { graphics.ReleaseHdc(dc); }
-                }
-                if (!printed || IsBlank(bitmap))
+                bitmap = PrintWindowFrame(h, r, stages);
+                printed = bitmap != null;
+                if (bitmap == null)
                 {
                     stages["backend"] = "BitBlt";
-                    bitmap.Dispose();
                     bitmap = CaptureVisibleWindow(h, r, frameWidth, frameHeight);
-                    printed = false;
-                }
-                else
-                {
-                    // DPI-virtualized PrintWindow renders can leave black padding.
-                    Rectangle painted = PaintedBounds(bitmap);
-                    if (painted.Width > 16 && painted.Height > 16 && (painted.Width < bitmap.Width || painted.Height < bitmap.Height))
-                    {
-                        Bitmap trimmed = bitmap.Clone(new Rectangle(0, 0, painted.Right, painted.Bottom), bitmap.PixelFormat);
-                        bitmap.Dispose();
-                        bitmap = trimmed;
-                    }
                 }
             }
             stages["captureMs"] = clock.ElapsedMilliseconds;
@@ -1622,42 +2140,100 @@ public class WindowsDriver : IPlatformDriver
         finally { ReleaseDC(h, source); }
     }
 
-    /// Bounding box of everything that is not uniform black, i.e. the region the
-    /// target actually painted. Used to strip the DPI-virtualization halo.
-    static Rectangle PaintedBounds(Bitmap bmp)
+    /// PrintWindow draws the whole window rectangle, invisible resize borders included,
+    /// from the DC origin, so render at window size and crop the DWM frame out of it.
+    /// A window whose DPI differs from its monitor's (DPI virtualization) renders at its
+    /// own logical size; the crop then scales by windowDpi / monitorDpi. The black-region
+    /// probe confirms which size Windows actually rendered before trusting that scale.
+    /// Returns null when PrintWindow fails or renders nothing, so BitBlt can take over.
+    static Bitmap PrintWindowFrame(IntPtr h, RECT frame, Dictionary<string, object> stages)
     {
-        int right = 0, bottom = 0;
-        int step = Math.Max(1, Math.Min(bmp.Width, bmp.Height) / 200);
-        for (int y = 0; y < bmp.Height; y += step)
+        RECT window;
+        if (!GetWindowRect(h, out window)) throw new ToolError("window_gone", "the target window closed");
+        int ww = window.Right - window.Left, wh = window.Bottom - window.Top;
+        int fw = frame.Right - frame.Left, fh = frame.Bottom - frame.Top;
+        double s = VirtualizationScale(h);
+        int lw = (int)Math.Round(ww * s), lh = (int)Math.Round(wh * s);
+        int bw = Math.Max(ww, lw), bh = Math.Max(wh, lh);
+        if (ww <= 0 || wh <= 0 || bw > 16384 || bh > 16384 || (long)bw * bh > 40000000) return null;
+        using (Bitmap full = new Bitmap(bw, bh, PixelFormat.Format24bppRgb))
         {
-            for (int x = 0; x < bmp.Width; x += step)
+            using (Graphics graphics = Graphics.FromImage(full))
             {
-                Color c = bmp.GetPixel(x, y);
-                if (c.R > 8 || c.G > 8 || c.B > 8)
-                {
-                    if (x > right) right = x;
-                    if (y > bottom) bottom = y;
-                }
+                IntPtr dc = graphics.GetHdc();
+                bool printed;
+                try { printed = PrintWindow(h, dc, 2); } // PW_RENDERFULLCONTENT
+                finally { graphics.ReleaseHdc(dc); }
+                if (!printed) return null;
+            }
+            bool virtualized = s < 0.99 ? AllDarkOutside(full, lw, lh) : s > 1.01 && !AllDarkOutside(full, ww, wh);
+            double k = virtualized ? s : 1.0;
+            int ox = frame.Left - window.Left, oy = frame.Top - window.Top;
+            Rectangle crop = new Rectangle((int)Math.Round(ox * k), (int)Math.Round(oy * k),
+                Math.Max(1, (int)Math.Round(fw * k)), Math.Max(1, (int)Math.Round(fh * k)));
+            crop.Intersect(new Rectangle(0, 0, bw, bh));
+            if (crop.Width < 1 || crop.Height < 1) return null;
+            if (virtualized) stages["dpiScale"] = Math.Round(s, 4);
+            Bitmap result = full.Clone(crop, PixelFormat.Format24bppRgb);
+            if (!IsBlank(result)) return result;
+            result.Dispose();
+            return null;
+        }
+    }
+
+    /// windowDpi / monitorDpi: 1 for DPI-aware windows, below 1 for DPI-unaware windows
+    /// that DWM stretches up, above 1 for system-aware windows on a lower-DPI monitor.
+    static double VirtualizationScale(IntPtr h)
+    {
+        try
+        {
+            uint windowDpi = GetDpiForWindow(h), monitorX, monitorY;
+            IntPtr monitor = MonitorFromWindow(h, 2); // MONITOR_DEFAULTTONEAREST
+            if (windowDpi == 0 || monitor == IntPtr.Zero || GetDpiForMonitor(monitor, 0, out monitorX, out monitorY) != 0 || monitorX == 0)
+                return 1.0;
+            return (double)windowDpi / monitorX;
+        }
+        catch (EntryPointNotFoundException) { return 1.0; } // pre-8.1 systems have no per-monitor DPI
+        catch (DllNotFoundException) { return 1.0; }
+    }
+
+    /// Calls visit(r, g, b) for a grid of pixels inside area; stops when visit returns false.
+    static void Sample(Bitmap bmp, Rectangle area, int maxSamples, Func<int, int, int, bool> visit)
+    {
+        area.Intersect(new Rectangle(0, 0, bmp.Width, bmp.Height));
+        if (area.Width <= 0 || area.Height <= 0) return;
+        int step = Math.Max(1, (int)Math.Sqrt((double)area.Width * area.Height / Math.Max(1, maxSamples)));
+        BitmapData data = bmp.LockBits(area, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+        try
+        {
+            byte[] row = new byte[area.Width * 3];
+            for (int y = 0; y < area.Height; y += step)
+            {
+                Marshal.Copy(new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride), row, 0, row.Length);
+                for (int x = 0; x < area.Width; x += step)
+                    if (!visit(row[x * 3 + 2], row[x * 3 + 1], row[x * 3])) return;
             }
         }
-        return new Rectangle(0, 0, Math.Min(bmp.Width, right + step), Math.Min(bmp.Height, bottom + step));
+        finally { bmp.UnlockBits(data); }
+    }
+
+    /// True when every sampled pixel right of x = w or below y = h is black, i.e. the
+    /// renderer drew nothing there. Two pixels of slack absorb rounding.
+    static bool AllDarkOutside(Bitmap bmp, int w, int h)
+    {
+        bool dark = true;
+        int samples = 0;
+        Func<int, int, int, bool> visit = (r, g, b) => { samples++; dark = r <= 8 && g <= 8 && b <= 8; return dark; };
+        Sample(bmp, new Rectangle(w + 2, 0, bmp.Width - w - 2, bmp.Height), 2000, visit);
+        if (dark) Sample(bmp, new Rectangle(0, h + 2, bmp.Width, bmp.Height - h - 2), 2000, visit);
+        return dark && samples > 0;
     }
 
     static bool IsBlank(Bitmap bmp)
     {
-        int samples = 0, dark = 0;
-        int stepX = Math.Max(1, bmp.Width / 12);
-        int stepY = Math.Max(1, bmp.Height / 12);
-        for (int y = 0; y < bmp.Height; y += stepY)
-        {
-            for (int x = 0; x < bmp.Width; x += stepX)
-            {
-                Color c = bmp.GetPixel(x, y);
-                samples++;
-                if (c.R < 6 && c.G < 6 && c.B < 6) dark++;
-            }
-        }
-        return samples > 0 && dark == samples;
+        bool blank = true;
+        Sample(bmp, new Rectangle(0, 0, bmp.Width, bmp.Height), 144, (r, g, b) => blank = r < 6 && g < 6 && b < 6);
+        return blank;
     }
 
     // ---- element resolution ----
@@ -1867,6 +2443,7 @@ public class WindowsDriver : IPlatformDriver
         AssertUnlocked();
         IntPtr h = ResolveWindow(p);
         AssertAppApproved(h);
+        AssertInputTarget(h);
         long index = Json.GetLong(p, "element_index", -1);
         string button = NormalizeButton(Json.GetString(p, "mouse_button") ?? Json.GetString(p, "mouseButton"));
         int count = (int)Json.GetLong(p, "click_count", Json.GetLong(p, "clickCount", 1));
@@ -1955,6 +2532,7 @@ public class WindowsDriver : IPlatformDriver
         PointerTarget target = element == null ? ResolvePoint(h, p, "x", "y") : ResolveElementPoint(h, element);
         if (physical)
         {
+            AssertInputTarget(h);
             Activate(h);
             ResolveWindow(p);
             target = element == null ? ResolvePoint(h, p, "x", "y") : ResolveElementPoint(h, element);
@@ -1985,6 +2563,7 @@ public class WindowsDriver : IPlatformDriver
         AssertAppApproved(h);
         string key = Json.GetString(p, "key");
         if (string.IsNullOrEmpty(key)) throw new ToolError("bad_request", "press_key requires 'key'");
+        AssertInputTarget(h);
         Activate(h);
         ResolveWindow(p);
         EnsureOverlay(8000);
@@ -2014,11 +2593,7 @@ public class WindowsDriver : IPlatformDriver
         m["super_r"] = 0x5C; m["rwin"] = 0x5C;
         m["caps_lock"] = 0x14; m["num_lock"] = 0x90; m["scroll_lock"] = 0x91;
         m["menu"] = 0x5D; m["apps"] = 0x5D; m["print"] = 0x2C; m["pause"] = 0x13;
-        m["period"] = 0xBE; m["greater"] = 0xBE; m["comma"] = 0xBC; m["less"] = 0xBC;
-        m["slash"] = 0xBF; m["question"] = 0xBF; m["backslash"] = 0xDC; m["bar"] = 0xDC;
-        m["semicolon"] = 0xBA; m["colon"] = 0xBA; m["apostrophe"] = 0xDE; m["quote"] = 0xDE;
-        m["minus"] = 0xBD; m["underscore"] = 0xBD; m["equal"] = 0xBB; m["plus"] = 0xBB;
-        m["bracketleft"] = 0xDB; m["bracketright"] = 0xDD; m["grave"] = 0xC0; m["asciitilde"] = 0xC0;
+        // Punctuation keysyms resolve through SymbolKeysyms and the target's keyboard layout.
         for (int i = 1; i <= 24; i++) { m["f" + i] = (ushort)(0x6F + i); }
         // Numpad: both X keysym style (KP_0) and the aliases the API documents.
         for (int i = 0; i <= 9; i++)
@@ -2046,17 +2621,82 @@ public class WindowsDriver : IPlatformDriver
         SendKey(vk, 0, flags);
     }
 
-    void Chord(IntPtr h, string chord, Dictionary<string, object> p)
+    /// X keysym names of punctuation. They resolve to the key that types the character
+    /// on the target's keyboard layout, plus the Shift/Ctrl/Alt that layout requires,
+    /// so "question" types '?' instead of '/' and non-US layouts get the right key.
+    static readonly Dictionary<string, char> SymbolKeysyms = new Dictionary<string, char>(StringComparer.OrdinalIgnoreCase) {
+        { "period", '.' }, { "comma", ',' }, { "slash", '/' }, { "backslash", '\\' }, { "semicolon", ';' },
+        { "apostrophe", '\'' }, { "quote", '\'' }, { "minus", '-' }, { "equal", '=' }, { "bracketleft", '[' },
+        { "bracketright", ']' }, { "grave", '`' }, { "exclam", '!' }, { "at", '@' }, { "numbersign", '#' },
+        { "dollar", '$' }, { "percent", '%' }, { "asciicircum", '^' }, { "ampersand", '&' }, { "asterisk", '*' },
+        { "parenleft", '(' }, { "parenright", ')' }, { "underscore", '_' }, { "plus", '+' }, { "braceleft", '{' },
+        { "braceright", '}' }, { "bar", '|' }, { "colon", ':' }, { "quotedbl", '"' }, { "less", '<' },
+        { "greater", '>' }, { "question", '?' }, { "asciitilde", '~' },
+    };
+
+    /// One resolved chord: virtual keys in press order, or a lone character the layout
+    /// cannot produce, which is then sent as Unicode input.
+    sealed class ResolvedChord
     {
-        string[] parts = chord.Split('+');
-        List<ushort> keys = new List<ushort>();
-        foreach (string raw in parts)
+        public List<ushort> Keys = new List<ushort>();
+        public char? Unicode;
+    }
+
+    static void AddKey(List<ushort> keys, ushort vk)
+    {
+        if (!keys.Contains(vk)) keys.Add(vk);
+    }
+
+    static ResolvedChord ResolveChord(IntPtr h, string chord)
+    {
+        List<string> tokens = new List<string>();
+        foreach (string raw in chord.Split('+'))
         {
             string token = raw.Trim();
-            if (token.Length == 0) continue;
-            keys.Add(ResolveKey(token));
+            if (token.Length > 0) tokens.Add(token);
         }
-        if (keys.Count == 0) throw new ToolError("bad_request", "empty key chord");
+        if (tokens.Count == 0) throw new ToolError("bad_request", "empty key chord");
+        IntPtr layout = GetKeyboardLayout(GetWindowThreadProcessId(h, IntPtr.Zero));
+        ResolvedChord resolved = new ResolvedChord();
+        foreach (string token in tokens)
+        {
+            if (DeniedKeys.Contains(token))
+                throw new ToolError("hard_denied", "the Windows/Meta/Super key ('" + token + "') is hard-denied: it opens Run, Settings and shell surfaces that Computer Use must never drive.");
+            ushort vk;
+            if (KeyMap.TryGetValue(token, out vk)) { AddKey(resolved.Keys, vk); continue; }
+            char c;
+            if (!SymbolKeysyms.TryGetValue(token, out c))
+            {
+                if (token.Length != 1) throw new ToolError("bad_key", "unknown key name '" + token + "'");
+                c = token[0];
+            }
+            short scan = VkKeyScanEx(c, layout);
+            if (scan == -1 || (scan & 0xFF) == 0xFF)
+            {
+                if (tokens.Count == 1) { resolved.Unicode = c; return resolved; }
+                throw new ToolError("bad_key", "the target window's keyboard layout has no key for '" + c + "'; use type_text for characters");
+            }
+            int shift = (scan >> 8) & 0xFF;
+            if ((shift & 1) != 0) AddKey(resolved.Keys, 0xA0); // VK_LSHIFT
+            if ((shift & 2) != 0) AddKey(resolved.Keys, 0xA2); // VK_LCONTROL
+            if ((shift & 4) != 0) AddKey(resolved.Keys, 0xA4); // VK_LMENU
+            AddKey(resolved.Keys, (ushort)(scan & 0xFF));
+        }
+        return resolved;
+    }
+
+    void Chord(IntPtr h, string chord, Dictionary<string, object> p)
+    {
+        ResolvedChord resolved = ResolveChord(h, chord);
+        if (resolved.Unicode.HasValue)
+        {
+            CheckCancel(p);
+            AssertForegroundInput(h);
+            SendUnicode(resolved.Unicode.Value, false);
+            SendUnicode(resolved.Unicode.Value, true);
+            return;
+        }
+        List<ushort> keys = resolved.Keys;
         int pressed = 0;
         try
         {
@@ -2079,24 +2719,6 @@ public class WindowsDriver : IPlatformDriver
         "super", "super_l", "super_r", "meta", "meta_l", "meta_r", "cmd", "command", "os", "os_l", "os_r"
     };
 
-    static ushort ResolveKey(string token)
-    {
-        if (DeniedKeys.Contains(token))
-            throw new ToolError("hard_denied", "the Windows/Meta/Super key ('" + token + "') is hard-denied: it opens Run, Settings and shell surfaces that Computer Use must never drive.");
-        ushort vk;
-        if (KeyMap.TryGetValue(token, out vk)) return vk;
-        if (token.Length == 1)
-        {
-            char c = token[0];
-            short scan = VkKeyScan(c);
-            if (scan != -1) return (ushort)(scan & 0xFF);
-            return (ushort)char.ToUpperInvariant(c);
-        }
-        throw new ToolError("bad_key", "unknown key name '" + token + "'");
-    }
-
-    [DllImport("user32.dll")] static extern short VkKeyScan(char ch);
-
     static void AssertForegroundInput(IntPtr h)
     {
         if (GetForegroundWindow() != h) throw new ToolError("focus_failed", "the selected window lost foreground input");
@@ -2110,6 +2732,7 @@ public class WindowsDriver : IPlatformDriver
         AssertAppApproved(h);
         string text = Json.GetString(p, "text");
         if (text == null) throw new ToolError("bad_request", "type_text requires 'text'");
+        AssertInputTarget(h);
         Activate(h);
         ResolveWindow(p);
         EnsureOverlay(8000);
@@ -2141,6 +2764,7 @@ public class WindowsDriver : IPlatformDriver
         double scrollX = Json.GetDouble(p, "scrollX", 0);
         if (Math.Abs(scrollX) < 0.0001 && Math.Abs(scrollY) < 0.0001)
             throw new ToolError("bad_request", "scroll requires a non-zero scrollX or scrollY");
+        AssertInputTarget(h);
         ResolvePoint(h, p, "x", "y");
         Activate(h);
         ResolveWindow(p);
@@ -2151,7 +2775,9 @@ public class WindowsDriver : IPlatformDriver
         Hold(40, p);
         AssertPointerReady(h, target);
         if (Math.Abs(scrollY) > 0.0001) SendMouseData(MOUSEEVENTF_WHEEL, (int)(-scrollY * 120));
-        if (Math.Abs(scrollX) > 0.0001) SendMouseData(MOUSEEVENTF_HWHEEL, (int)(-scrollX * 120));
+        // WHEEL: positive rotates away from the user (content moves up), so scrollY > 0
+        // (scroll down) is negative. HWHEEL: positive tilts right, so scrollX > 0 stays positive.
+        if (Math.Abs(scrollX) > 0.0001) SendMouseData(MOUSEEVENTF_HWHEEL, (int)(scrollX * 120));
         Dictionary<string, object> r = new Dictionary<string, object>();
         r["scrolled"] = true;
         r["screenX"] = target.Point.X; r["screenY"] = target.Point.Y;
@@ -2167,6 +2793,7 @@ public class WindowsDriver : IPlatformDriver
         if (!Json.GetBool(p, "useSystemPointer", true))
             throw new ToolError("ACCESSIBILITY_DRAG_UNAVAILABLE", "Windows UI Automation has no generic drag action; request the system pointer");
         List<ushort> modifiers = Modifiers(p);
+        AssertInputTarget(h);
         ResolvePoint(h, p, "from_x", "from_y");
         ResolvePoint(h, p, "to_x", "to_y");
         Activate(h);
@@ -2235,6 +2862,7 @@ public class WindowsDriver : IPlatformDriver
         if (elementIndex < 0) throw new ToolError("bad_request", "set_value requires 'element_index'");
         string value = Json.GetString(p, "value");
         if (value == null) throw new ToolError("bad_request", "set_value requires 'value'");
+        AssertInputTarget(h);
         AutomationElement el = ElementAt(h, elementIndex);
         object pattern;
         if (!el.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
@@ -2257,6 +2885,7 @@ public class WindowsDriver : IPlatformDriver
         string action = Json.GetString(p, "action");
         if (elementIndex < 0 || string.IsNullOrEmpty(action))
             throw new ToolError("bad_request", "perform_secondary_action requires 'element_index' and 'action'");
+        AssertInputTarget(h);
         AutomationElement el = ElementAt(h, elementIndex);
         string a = action.Trim().ToLowerInvariant();
         object pattern;
@@ -2292,6 +2921,429 @@ public class WindowsDriver : IPlatformDriver
         Dictionary<string, object> r = new Dictionary<string, object>();
         r["performed"] = action;
         r["element_index"] = elementIndex;
+        return r;
+    }
+
+    // ---- element queries: approval labels and search ----
+    static readonly HashSet<string> ActionableRoles = new HashSet<string>(StringComparer.Ordinal) {
+        "Button", "SplitButton", "MenuItem", "Hyperlink", "ListItem", "TreeItem", "TabItem", "CheckBox",
+        "RadioButton", "ComboBox", "DataItem", "HeaderItem",
+    };
+
+    static bool Actionable(ElementFacts facts)
+    {
+        return facts.Actions.Contains("Invoke") || facts.Actions.Contains("Toggle") || facts.Actions.Contains("Select")
+            || facts.Actions.Contains("ExpandCollapse") || ActionableRoles.Contains(facts.Role);
+    }
+
+    static string LabelOf(ElementFacts facts)
+    {
+        return facts.Role + (facts.Name.Length > 0 ? " \"" + Trim(facts.Name, 120) + "\"" : "");
+    }
+
+    static HashSet<int> ProcessIdsOf(IntPtr h)
+    {
+        WindowApp app = AppOfWindow(h);
+        HashSet<int> pids = new HashSet<int> { (int)app.Owner.Pid };
+        if (app.Hosted != null) pids.Add((int)app.Hosted.Pid);
+        return pids;
+    }
+
+    static ElementFacts CachedFacts(AutomationElement element)
+    {
+        return FactsFromCache(element.GetUpdatedCache(WalkCache()));
+    }
+
+    /// Ancestor-or-self chain (deepest first) for an element, up to the window root.
+    static List<ElementFacts> ChainFrom(AutomationElement element, IntPtr root)
+    {
+        List<ElementFacts> chain = new List<ElementFacts>();
+        TreeWalker walker = TreeWalker.ControlViewWalker;
+        AutomationElement node = element;
+        for (int depth = 0; depth < 12 && node != null; depth++)
+        {
+            AutomationElement cached;
+            try { cached = node.GetUpdatedCache(WalkCache()); }
+            catch (Exception) { break; } // the element vanished; keep what was read
+            chain.Add(FactsFromCache(cached));
+            object handle = cached.GetCachedPropertyValue(AutomationElement.NativeWindowHandleProperty);
+            if (handle is int && new IntPtr((int)handle) == root) break;
+            try { node = walker.GetParent(node); }
+            catch (Exception) { break; } // parent unavailable; the chain ends here
+        }
+        return chain;
+    }
+
+    /// Descend the window's own subtree to the point, choosing the smallest containing
+    /// child at each level. Works while other windows still cover the target.
+    static List<ElementFacts> DescendTo(IntPtr surface, System.Windows.Point point)
+    {
+        List<ElementFacts> chain = new List<ElementFacts>();
+        AutomationElement node;
+        try { node = AutomationElement.FromHandle(surface); }
+        catch (Exception) { return chain; } // no UIA provider: no labels
+        int visited = 0;
+        for (int depth = 0; depth < 48 && node != null && visited < 3000; depth++)
+        {
+            Budget.Check();
+            AutomationElementCollection kids;
+            try { using (WalkCache().Activate()) kids = node.FindAll(TreeScope.Children, Condition.TrueCondition); }
+            catch (Exception) { break; } // the subtree vanished mid-read
+            AutomationElement best = null;
+            ElementFacts bestFacts = null;
+            double bestArea = double.MaxValue;
+            foreach (AutomationElement k in kids)
+            {
+                visited++;
+                ElementFacts f;
+                try
+                {
+                    if (Cached(k, AutomationElement.IsOffscreenProperty) as bool? == true) continue;
+                    f = FactsFromCache(k);
+                }
+                catch (Exception) { continue; } // an unreadable sibling cannot be the hit
+                if (f.Bounds.IsEmpty || !f.Bounds.Contains(point)) continue;
+                double area = f.Bounds.Width * f.Bounds.Height;
+                if (area <= bestArea) { best = k; bestFacts = f; bestArea = area; }
+            }
+            if (best == null) break;
+            chain.Insert(0, bestFacts);
+            node = best;
+        }
+        return chain;
+    }
+
+    /// UI Automation reports every element of a minimized window as offscreen, so a
+    /// search or hit test there would quietly find nothing.
+    static void AssertNotMinimized(IntPtr h, string what)
+    {
+        if (IsIconic(h))
+            throw new ToolError("window_minimized", "window " + h.ToInt64() + " is minimized, so " + what + ": call activate_window (or restore it) first.");
+    }
+
+    static List<object> LabelsOf(List<ElementFacts> chain)
+    {
+        List<object> labels = new List<object>();
+        ElementFacts actionable = chain.Find(Actionable);
+        ElementFacts named = chain.Find(f => f.Name.Length > 0);
+        if (actionable != null) labels.Add(LabelOf(actionable));
+        if (named != null && named != actionable) labels.Add(LabelOf(named));
+        return labels;
+    }
+
+    /// Names what a coordinate action would hit, so the approval policy can judge a
+    /// pixel click the way it judges an element click.
+    public Dictionary<string, object> HitTest(Dictionary<string, object> p)
+    {
+        CheckCancel(p);
+        AssertUnlocked();
+        IntPtr h = ResolveWindow(p);
+        AssertAppApproved(h);
+        AssertNotCloaked(h);
+        AssertNotMinimized(h, "its coordinates point at nothing");
+        PointerTarget target = ResolvePoint(h, p, "x", "y");
+        System.Windows.Point point = new System.Windows.Point(target.Point.X, target.Point.Y);
+        List<ElementFacts> chain = null;
+        string route = "descend";
+        try
+        {
+            AutomationElement hit = AutomationElement.FromPoint(point);
+            object pid = hit == null ? null : hit.GetCurrentPropertyValue(AutomationElement.ProcessIdProperty);
+            if (pid is int && ProcessIdsOf(h).Contains((int)pid)) { chain = ChainFrom(hit, target.Surface); route = "point"; }
+        }
+        catch (ToolError) { throw; }
+        catch (Exception) { chain = null; } // fall back to the window's own subtree
+        if (chain == null || chain.Count == 0) chain = DescendTo(target.Surface, point);
+        Dictionary<string, object> r = new Dictionary<string, object>();
+        r["screenX"] = target.Point.X;
+        r["screenY"] = target.Point.Y;
+        r["labels"] = LabelsOf(chain);
+        r["route"] = route;
+        string dialog = DialogContext(h);
+        if (dialog != null) r["dialog"] = dialog;
+        return r;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+
+    /// The default push button of a classic dialog: Enter activates it wherever focus is.
+    static string DefaultButtonLabel(IntPtr dialog)
+    {
+        if (ClassOf(dialog) != "#32770") return null;
+        IntPtr result;
+        if (SendMessageTimeoutW(dialog, 0x0400, IntPtr.Zero, IntPtr.Zero, 0x0002, 200, out result) == IntPtr.Zero) return null; // DM_GETDEFID, SMTO_ABORTIFHUNG
+        long value = result.ToInt64();
+        if (((value >> 16) & 0xFFFF) != 0x534B) return null; // DC_HASDEFID
+        IntPtr button = GetDlgItem(dialog, (int)(value & 0xFFFF));
+        if (button == IntPtr.Zero) return null;
+        string text = TitleOf(button).Replace("&", "");
+        return text.Length > 0 ? "Button \"" + Trim(text, 120) + "\"" : null;
+    }
+
+    /// Title and message of a classic dialog, so "OK" or "Yes" can be judged by what it confirms.
+    static string DialogContext(IntPtr h)
+    {
+        if (ClassOf(h) != "#32770") return null;
+        StringBuilder text = new StringBuilder(TitleOf(h));
+        int statics = 0;
+        EnumChildWindows(h, delegate(IntPtr child, IntPtr lp)
+        {
+            if (text.Length < 400 && IsWindowVisible(child) && ClassOf(child) == "Static")
+            {
+                string t = TitleOf(child).Trim();
+                if (t.Length > 0) { text.Append(" | ").Append(t); statics++; }
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (statics == 0)
+        {
+            // Task dialogs draw their text in DirectUI; UI Automation still exposes it.
+            try
+            {
+                AutomationElementCollection texts;
+                using (WalkCache().Activate())
+                    texts = AutomationElement.FromHandle(h).FindAll(TreeScope.Descendants,
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
+                for (int i = 0; i < texts.Count && i < 20 && text.Length < 400; i++)
+                {
+                    string t = SafeString(Cached(texts[i], AutomationElement.NameProperty) as string).Trim();
+                    if (t.Length > 0) text.Append(" | ").Append(t);
+                }
+            }
+            catch (Exception) { } // no UIA text: the title alone describes the dialog
+        }
+        return Trim(text.ToString().Replace('\r', ' ').Replace('\n', ' '), 400);
+    }
+
+    /// Names the control that a key such as Enter or Space would act on.
+    public Dictionary<string, object> FocusedElement(Dictionary<string, object> p)
+    {
+        CheckCancel(p);
+        AssertUnlocked();
+        IntPtr h = ResolveWindow(p);
+        AssertAppApproved(h);
+        AssertNotCloaked(h);
+        AutomationElement focused = null;
+        string source = "none";
+        if (GetForegroundWindow() == h)
+        {
+            try
+            {
+                AutomationElement candidate = AutomationElement.FocusedElement;
+                object pid = candidate == null ? null : candidate.GetCurrentPropertyValue(AutomationElement.ProcessIdProperty);
+                if (pid is int && ProcessIdsOf(h).Contains((int)pid)) { focused = candidate; source = "uia"; }
+            }
+            catch (Exception) { focused = null; } // focus moved while it was read
+        }
+        if (focused == null)
+        {
+            GUITHREADINFO info = new GUITHREADINFO();
+            info.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+            if (GetGUIThreadInfo(GetWindowThreadProcessId(h, IntPtr.Zero), ref info) && info.hwndFocus != IntPtr.Zero
+                && GetAncestor(info.hwndFocus, 2) == h)
+            {
+                try { focused = AutomationElement.FromHandle(info.hwndFocus); source = "thread"; }
+                catch (Exception) { focused = null; } // the focus window closed
+            }
+        }
+        List<object> labels = new List<object>();
+        bool onButton = false;
+        if (focused != null)
+        {
+            try
+            {
+                ElementFacts facts = CachedFacts(focused);
+                labels.Add(LabelOf(facts));
+                onButton = facts.Role == "Button";
+            }
+            catch (Exception) { source = "none"; } // the focused element vanished
+        }
+        // Enter on a focused push button presses that button; elsewhere it presses the default one.
+        string defaultButton = onButton ? null : DefaultButtonLabel(h);
+        if (defaultButton != null && !labels.Contains(defaultButton)) labels.Add(defaultButton);
+        Dictionary<string, object> r = new Dictionary<string, object>();
+        r["labels"] = labels;
+        r["source"] = source;
+        string dialog = DialogContext(h);
+        if (dialog != null) r["dialog"] = dialog;
+        return r;
+    }
+
+    sealed class FindMatch
+    {
+        public AutomationElement Element;
+        public ElementFacts Facts;
+        public string RuntimeId;
+        public int Depth;
+    }
+
+    sealed class FindResult
+    {
+        public List<FindMatch> Matches = new List<FindMatch>();
+        public int Scanned;
+        public bool Truncated;
+        public string StopReason;
+    }
+
+    static bool MatchesQuery(ElementFacts facts, string name, string role, string automationId)
+    {
+        if (!string.IsNullOrEmpty(name) && facts.Name.IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0) return false;
+        if (!string.IsNullOrEmpty(role) && !string.Equals(facts.Role, role.Replace("ControlType.", ""), StringComparison.OrdinalIgnoreCase)) return false;
+        if (!string.IsNullOrEmpty(automationId) && !string.Equals(facts.AutomationId, automationId, StringComparison.OrdinalIgnoreCase)) return false;
+        return true;
+    }
+
+    /// Breadth-first search of the whole window, menus included, so shallow matches come first.
+    static FindResult ScanWindow(IntPtr h, string name, string role, string automationId, bool includeOffscreen, int maxResults, int maxScan)
+    {
+        FindResult result = new FindResult();
+        AutomationElement root;
+        try { root = AutomationElement.FromHandle(h); }
+        catch (Exception ex) { throw new ToolError("uia_unavailable", "UI Automation cannot read this window: " + ex.Message); }
+        Queue<KeyValuePair<AutomationElement, int>> queue = new Queue<KeyValuePair<AutomationElement, int>>();
+        queue.Enqueue(new KeyValuePair<AutomationElement, int>(root, 0));
+        while (queue.Count > 0)
+        {
+            Budget.Check();
+            // Some providers answer at ~15-40 ms per element; stop with partial results
+            // rather than letting the request budget expire.
+            if (Budget.RemainingMs() < 1000) { result.Truncated = true; result.StopReason = "time"; return result; }
+            KeyValuePair<AutomationElement, int> item = queue.Dequeue();
+            AutomationElementCollection kids;
+            try { using (WalkCache().Activate()) kids = item.Key.FindAll(TreeScope.Children, Condition.TrueCondition); }
+            catch (Exception) { continue; } // a subtree that vanished mid-scan
+            foreach (AutomationElement k in kids)
+            {
+                if (result.Scanned >= maxScan) { result.Truncated = true; result.StopReason = "max_scan"; return result; }
+                result.Scanned++;
+                ElementFacts facts;
+                try
+                {
+                    if (!includeOffscreen && Cached(k, AutomationElement.IsOffscreenProperty) as bool? == true) continue;
+                    facts = FactsFromCache(k);
+                }
+                catch (Exception) { continue; } // the element vanished during the read
+                if (MatchesQuery(facts, name, role, automationId))
+                {
+                    int[] runtime = Cached(k, AutomationElement.RuntimeIdProperty) as int[];
+                    result.Matches.Add(new FindMatch { Element = k, Facts = facts, Depth = item.Value, RuntimeId = runtime == null ? null : string.Join(".", runtime) });
+                    if (result.Matches.Count >= maxResults) return result;
+                }
+                if (item.Value + 1 < 64) queue.Enqueue(new KeyValuePair<AutomationElement, int>(k, item.Value + 1));
+            }
+        }
+        return result;
+    }
+
+    static Dictionary<string, object> SummaryOf(long idx, ElementFacts facts, int depth, bool details)
+    {
+        Dictionary<string, object> summary = new Dictionary<string, object>();
+        summary["index"] = idx;
+        summary["role"] = facts.Role;
+        summary["name"] = facts.Name;
+        summary["depth"] = depth;
+        summary["focused"] = facts.Focused;
+        if (details) summary["automationId"] = facts.AutomationId;
+        System.Windows.Rect rect = facts.Bounds;
+        if (!rect.IsEmpty && rect.Width > 0 && rect.Height > 0)
+        {
+            summary["x"] = (int)rect.X;
+            summary["y"] = (int)rect.Y;
+            summary["width"] = (int)rect.Width;
+            summary["height"] = (int)rect.Height;
+        }
+        summary["actions"] = facts.Actions;
+        if (facts.Selected.HasValue) summary["selected"] = facts.Selected.Value;
+        if (!facts.Password && facts.Actions.Contains("SetValue"))
+        {
+            summary["valueWritable"] = !facts.ValueReadOnly;
+            if (!string.IsNullOrEmpty(facts.Value)) summary["value"] = Trim(SafeString(facts.Value), 200);
+        }
+        if (!facts.Enabled) summary["enabled"] = false;
+        return summary;
+    }
+
+    /// Search the window's accessibility tree and add the matches to its element
+    /// snapshot, so element_index actions can use them without a full tree read.
+    public Dictionary<string, object> FindElement(Dictionary<string, object> p)
+    {
+        CheckCancel(p);
+        AssertUnlocked();
+        IntPtr h = ResolveWindow(p);
+        AssertAppApproved(h);
+        AssertNotCloaked(h);
+        string name = Json.GetString(p, "name");
+        string role = Json.GetString(p, "role");
+        string automationId = Json.GetString(p, "automation_id") ?? Json.GetString(p, "automationId");
+        if (string.IsNullOrEmpty(name) && string.IsNullOrEmpty(role) && string.IsNullOrEmpty(automationId))
+            throw new ToolError("bad_request", "find_element needs name, role or automation_id");
+        int maxResults = (int)Math.Max(1, Math.Min(50, Json.GetLong(p, "max_results", 10)));
+        long timeoutMs = Math.Max(0, Math.Min(30000, Json.GetLong(p, "timeout_ms", 0)));
+        string until = (Json.GetString(p, "until") ?? "appear").Trim().ToLowerInvariant();
+        if (until != "appear" && until != "disappear") throw new ToolError("bad_request", "until must be 'appear' or 'disappear'");
+        bool includeOffscreen = Json.GetBool(p, "include_offscreen", false);
+        int maxScan = (int)Math.Max(100, Math.Min(20000, Json.GetLong(p, "max_scan", 5000)));
+
+        Stopwatch clock = Stopwatch.StartNew();
+        FindResult found;
+        bool satisfied;
+        int polls = 0;
+        while (true)
+        {
+            polls++;
+            AssertNotMinimized(h, "its elements cannot be searched");
+            found = ScanWindow(h, name, role, automationId, includeOffscreen, until == "appear" ? maxResults : 1, maxScan);
+            AssertNotMinimized(h, "its elements cannot be searched"); // minimized mid-scan: "disappeared" would be a lie
+            satisfied = until == "appear" ? found.Matches.Count > 0 : found.Matches.Count == 0 && !found.Truncated;
+            if (satisfied || found.StopReason == "time" || clock.ElapsedMilliseconds + 250 > timeoutMs) break;
+            Hold(250, p);
+            if (!IsWindow(h)) throw new ToolError("window_gone", "window " + h.ToInt64() + " closed while waiting");
+        }
+
+        Snapshot snap;
+        bool created = false;
+        lock (_sync)
+        {
+            if (!_snapshots.TryGetValue(h.ToInt64(), out snap) || (DateTime.UtcNow - snap.At).TotalMilliseconds > _snapshotTtlMs)
+            {
+                snap = new Snapshot { WindowId = h.ToInt64(), At = DateTime.UtcNow, MaxDepth = 25 };
+                _snapshots[snap.WindowId] = snap;
+                created = true;
+            }
+        }
+        long next = 0;
+        foreach (long key in snap.Elements.Keys) next = Math.Max(next, key + 1);
+        List<object> matches = new List<object>();
+        if (until == "appear")
+        {
+            foreach (FindMatch m in found.Matches)
+            {
+                long idx;
+                if (m.RuntimeId == null || !snap.IndexByRuntime.TryGetValue(m.RuntimeId, out idx))
+                {
+                    idx = next++;
+                    snap.Elements[idx] = m.Element;
+                    snap.Facts[idx] = m.Facts;
+                    if (m.RuntimeId != null) { snap.IndexByRuntime[m.RuntimeId] = idx; snap.RuntimeIds.Add(m.RuntimeId); }
+                    snap.Summary.Add(SummaryOf(idx, m.Facts, m.Depth, snap.Details));
+                }
+                matches.Add(SummaryOf(idx, m.Facts, m.Depth, true));
+            }
+        }
+        Dictionary<string, object> r = new Dictionary<string, object>();
+        r["matches"] = matches;
+        r["count"] = (long)matches.Count;
+        r["scanned"] = (long)found.Scanned;
+        r["truncated"] = found.Truncated;
+        if (found.StopReason != null) r["stopReason"] = found.StopReason;
+        r["until"] = until;
+        r["satisfied"] = satisfied;
+        r["polls"] = (long)polls;
+        r["elapsedMs"] = clock.ElapsedMilliseconds;
+        r["snapshotAt"] = snap.At.ToString("o");
+        r["snapshotCreated"] = created; // earlier element indexes for this window are gone
         return r;
     }
 }

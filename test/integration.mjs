@@ -12,6 +12,7 @@ import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { readFile, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inflateSync } from 'node:zlib';
 import { apply } from '../lib/index.js';
 import { connectCua } from '../lib/api.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -34,7 +35,7 @@ function makeCtx(registry, services = new Map()) {
       if (service === 'attachments') {
         return {
           saveImage: async ({ data, mediaType, name }) => {
-            saved.push({ mediaType, name, bytes: data.length });
+            saved.push({ mediaType, name, bytes: data.length, data });
             return { attachmentId: 'sha256:test-' + saved.length, mediaType, bytes: data.length, width: 1280, height: 720, name };
           },
         };
@@ -77,6 +78,46 @@ services.set('computerUse', {
 });
 await apply(makeCtx(tools, services), { approval: 'sensitive' });
 
+/** Top-left pixel of the first run of a colour in an 8-bit RGB(A) PNG. */
+function findColor(png, match) {
+  let offset = 8;
+  let width = 0, height = 0, type = 0;
+  const idat = [];
+  while (offset < png.length) {
+    const length = png.readUInt32BE(offset);
+    const name = png.subarray(offset + 4, offset + 8).toString('latin1');
+    const data = png.subarray(offset + 8, offset + 8 + length);
+    if (name === 'IHDR') { width = data.readUInt32BE(0); height = data.readUInt32BE(4); type = data[9]; }
+    if (name === 'IDAT') idat.push(data);
+    offset += 12 + length;
+  }
+  const bpp = type === 6 ? 4 : 3;
+  const raw = inflateSync(Buffer.concat(idat));
+  const stride = width * bpp;
+  const out = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    for (let x = 0; x < stride; x++) {
+      const a = x >= bpp ? out[y * stride + x - bpp] : 0;
+      const b = y > 0 ? out[(y - 1) * stride + x] : 0;
+      const c = x >= bpp && y > 0 ? out[(y - 1) * stride + x - bpp] : 0;
+      let v = raw[y * (stride + 1) + 1 + x];
+      if (filter === 1) v += a;
+      else if (filter === 2) v += b;
+      else if (filter === 3) v += (a + b) >> 1;
+      else if (filter === 4) { const p = a + b - c; const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c); v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c; }
+      out[y * stride + x] = v & 255;
+    }
+  }
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * bpp;
+      if (match(out[i], out[i + 1], out[i + 2])) return { x, y };
+    }
+  }
+  return undefined;
+}
+
 async function changeGeometry(mode) {
   const command = mode + ':' + Date.now();
   await writeFile(geometryFile, command);
@@ -90,13 +131,14 @@ async function changeGeometry(mode) {
 try {
   const names = [...tools.keys()].sort();
   console.log('registered (' + names.length + '): ' + names.join(', '));
-  assert.equal(names.length, 18);
-  assert.ok(tools.has('mouse_move') && tools.has('cua'));
+  assert.equal(names.length, 19);
+  assert.ok(tools.has('mouse_move') && tools.has('cua') && tools.has('find_element'));
 
   const health = await tools.get('computer_use_health').execute({}, {});
   helperPid = health.pid;
   const status = await services.get('cuaAccess').systemStatus();
-  assert.equal(status.protocolVersion, 3);
+  if (status.sessionLocked) throw new Error('the Windows session is locked (lock screen in front); unlock it and run the integration test again');
+  assert.equal(status.protocolVersion, 4);
   assert.equal(status.platform, 'windows');
   assert.equal(status.pid, undefined);
   console.log('health: platform=' + health.platform + ' windows=' + health.windows + ' helper=' + health.helper.exists + ' compiler=' + (health.helper.compiler !== null));
@@ -123,6 +165,15 @@ try {
   assert.ok(Number.isInteger(shot.screenshots[0].zIndex), 'each screenshot carries a zIndex');
   assert.ok(Number.isFinite(shot.screenshots[0].originX), 'each screenshot carries its screen origin');
   console.log('screenshots: ' + shot.screenshots.map(s => s.id + ' ' + s.width + 'x' + s.height + '@' + s.originX + ',' + s.originY + ' z=' + s.zIndex).join(' | '));
+  // PrintWindow frames used to land about 7px off the window; the marker panel must
+  // sit exactly where the client area says it is.
+  const primary = shot.screenshots[0];
+  const marker = findColor(saved[saved.length - shot.screenshots.length].data, (r, g, b) => r > 240 && g < 20 && b > 240);
+  assert.ok(marker, 'the magenta marker should be visible in the window screenshot');
+  const expected = { x: shot.clientBounds.x - primary.originX + 40, y: shot.clientBounds.y - primary.originY + 160 };
+  assert.ok(Math.abs(marker.x - expected.x) <= 1 && Math.abs(marker.y - expected.y) <= 1,
+    'marker at ' + JSON.stringify(marker) + ', expected ' + JSON.stringify(expected));
+  console.log('screenshot geometry: marker at ' + marker.x + ',' + marker.y + ' as expected (' + primary.diagnostic?.stages?.backend + ')');
   const rendered = tools.get('get_window_state').output.render({}, shot);
   console.log('render parts: ' + rendered.map(part => part.type).join('+'));
 
@@ -183,6 +234,35 @@ try {
   assert.equal(dry.dryRun, true);
   console.log('dry-run click did not touch the OS: ' + JSON.stringify(dry.wouldClick.x));
 
+  // find_element searches the whole tree; a pixel click on what it finds is judged by
+  // the control under the pointer, the same way an element click is.
+  const found = await dryRegistry.get('find_element').execute({ window: { id: target.id }, name: 'delete all' }, {});
+  assert.ok(found.count >= 1, 'find_element should locate the fixture button');
+  const button = found.matches[0];
+  const frame = (await dryRegistry.get('get_window').execute({ window: { id: target.id } }, {})).window.bounds;
+  let mark = approvals.length;
+  await dryRegistry.get('click').execute({ window: { id: target.id },
+    x: button.x + Math.floor(button.width / 2) - frame.x, y: button.y + Math.floor(button.height / 2) - frame.y }, {});
+  assert.ok(approvals.slice(mark).includes('click'), 'a pixel click on "Delete all" must be gated by approval');
+  console.log('find_element found [' + button.index + '] "' + button.name + '" in ' + found.elapsedMs + 'ms; a pixel click on it asked for approval');
+
+  // An app's own dialog is reachable now; Enter in it is judged by what the dialog confirms.
+  await changeGeometry('dialog');
+  await delay(600);
+  const dialogWindow = (await dryRegistry.get('list_windows').execute({}, {})).windows.find(window => window.title === 'DSH CU Test Dialog');
+  assert.ok(dialogWindow, 'the fixture dialog should be listed');
+  mark = approvals.length;
+  await dryRegistry.get('press_key').execute({ window: { id: dialogWindow.id }, key: 'Return' }, {});
+  assert.ok(approvals.slice(mark).includes('press_key'), 'Return in a "Delete all fixture items?" dialog must be gated by approval');
+  mark = approvals.length;
+  await dryRegistry.get('press_key').execute({ window: { id: dialogWindow.id }, key: 'Tab' }, {});
+  assert.equal(approvals.length, mark, 'Tab presses nothing and needs no approval');
+  const blocked = await tools.get('get_window_state').execute({ window: { id: target.id }, include_text: true, include_screenshot: false }, {});
+  assert.equal(blocked.blockedBy?.id, dialogWindow.id, 'the form should name the dialog that blocks it');
+  await changeGeometry('dialogclose');
+  await delay(400);
+  console.log('app dialog: reachable, Return gated by its message, blockedBy reported');
+
   const denyRegistry = new Map();
   apply(makeCtx(denyRegistry), { denyApps: [target.app.name] });
   await assert.rejects(
@@ -214,7 +294,7 @@ try {
     const moved = await hover(unit, unit);
     assert.deepEqual([moved.screenX - observed.clientBounds.x, moved.screenY - observed.clientBounds.y], [x, y]);
   }
-  console.log('protocol v3, 64px icon, CUA object, cropped attachment, translation and resize guard verified');
+  console.log('protocol v4, 64px icon, CUA object, cropped attachment, translation and resize guard verified');
 
   await changeGeometry('restore');
   observed = await observe();
@@ -228,10 +308,49 @@ try {
     const typed = await tools.get('type_text').execute({ window: { id: target.id }, text: '-typed' }, {});
     assert.equal(typed.typed, 6);
     console.log('type_text: ' + JSON.stringify(typed));
+
+    // Punctuation keysyms keep their Shift through the target's keyboard layout.
+    await tools.get('press_key').execute({ window: { id: target.id }, key: 'question' }, {});
+    await tools.get('press_key').execute({ window: { id: target.id }, key: 'plus' }, {});
+    const keyed = (await tools.get('find_element').execute({ window: { id: target.id }, automation_id: 'cu-test-input' }, {})).matches[0];
+    assert.match(String(keyed?.value ?? ''), /-typed[?？][+＋]$/, 'press_key question/plus should type ? and + (got ' + JSON.stringify(keyed?.value) + ')');
+    console.log('press_key question/plus: ' + JSON.stringify(String(keyed.value).slice(-8)));
+
+    // Wheel direction: positive scrollY scrolls down (negative wheel delta), positive scrollX right.
+    const client = (await observe()).clientBounds;
+    const wheel = (await tools.get('find_element').execute({ window: { id: target.id }, automation_id: 'cu-test-wheel' }, {})).matches[0];
+    assert.ok(wheel, 'the wheel panel should be found by automation id');
+    const relative = (value, origin, size) => Math.round((value - origin) * 1000 / size);
+    const point = { relative: true, x: relative(wheel.x + wheel.width / 2, client.x, client.width), y: relative(wheel.y + wheel.height / 2, client.y, client.height) };
+    await tools.get('scroll').execute({ window: { id: target.id }, ...point, scrollY: 1 }, {});
+    await tools.get('scroll').execute({ window: { id: target.id }, ...point, scrollX: 1 }, {});
+    const report = await tools.get('find_element').execute({ window: { id: target.id }, name: 'wheel v=-120 h=120', role: 'Text', timeout_ms: 2000 }, {});
+    if (!report.satisfied) {
+      const actual = await tools.get('find_element').execute({ window: { id: target.id }, name: 'wheel v=', role: 'Text' }, {});
+      assert.fail('scroll direction: expected "wheel v=-120 h=120", the fixture reports ' + JSON.stringify(actual.matches[0]?.name));
+    }
+    console.log('scroll direction: ' + report.matches[0].name);
   } catch (error) {
     if (!['focus_failed', 'pointer_intercepted_by_foreign_window'].includes(error.code)) throw error;
-    console.log('SKIP remaining physical input: Windows input guard returned ' + error.code);
+    console.log('SKIP remaining physical input: Windows input guard returned ' + error.code + ': ' + error.message);
   }
+
+  // Transient UI of the same app is captured beside the window.
+  await changeGeometry('menu');
+  await delay(300);
+  const withMenu = await tools.get('get_window_state').execute({ window: { id: target.id }, include_screenshot: true }, {});
+  assert.ok(withMenu.screenshots.length >= 2, 'an open context menu should be captured beside the window');
+  await changeGeometry('menuclose');
+  console.log('context menu captured: ' + withMenu.screenshots.length + ' screenshots');
+
+  // A cloaked window (another virtual desktop, a suspended frame) is refused, not captured blank.
+  await changeGeometry('cloak');
+  await delay(300);
+  await assert.rejects(() => tools.get('get_window_state').execute({ window: { id: target.id }, include_text: true, include_screenshot: false }, {}),
+    { code: 'window_cloaked' });
+  await changeGeometry('uncloak');
+  await delay(300);
+  console.log('cloaked window refused with window_cloaked');
   await services.get('cuaAccess').revoke(target.app.id);
   await assert.rejects(() => app.getWindows(), { code: 'APP_ACCESS_REVOKED' });
   await assert.rejects(() => win.getAccessibilityTree(), { code: 'APP_ACCESS_REVOKED' });

@@ -141,6 +141,9 @@ public static class Program
             case "invalidate_state": return _driver.InvalidateState(p);
             case "start_audio_recording": return _driver.StartAudioRecording(p);
             case "stop_audio_recording": return _driver.StopAudioRecording(p);
+            case "hit_test": return _driver.HitTest(p);
+            case "focused_element": return _driver.FocusedElement(p);
+            case "find_element": return _driver.FindElement(p);
             case "shutdown": return new Dictionary<string, object> { { "bye", true } };
             default: throw new ToolError("unknown_method", "unknown method '" + method + "'");
         }

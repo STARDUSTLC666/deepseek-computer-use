@@ -30,7 +30,7 @@ function setup(config = {}, services = {}) {
 
 test('all tool parameters are compiled object-rooted JSON Schema', () => {
   const { tools } = setup();
-  assert.equal(tools.size, 17);
+  assert.equal(tools.size, 18);
   for (const tool of tools.values()) {
     assert.equal(tool.parameters.type, 'object', tool.name);
     assert.equal(typeof tool.parameters.properties, 'object', tool.name);
@@ -194,7 +194,7 @@ test('the provider slot is exclusive and startup rollback releases it after tool
   const closing = handlers.get('dispose')();
   await assert.rejects(firstTool.execute({}, {}), { code: 'PROVIDER_SHUTTING_DOWN' });
   await closing;
-  assert.deepEqual(actions, [...Array(17).fill('tool'), 'slot']);
+  assert.deepEqual(actions, [...Array(18).fill('tool'), 'slot']);
   assert.equal(owner, undefined);
   actions.length = 0;
   let count = 0;
