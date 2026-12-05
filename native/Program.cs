@@ -144,6 +144,9 @@ public static class Program
             case "hit_test": return _driver.HitTest(p);
             case "focused_element": return _driver.FocusedElement(p);
             case "find_element": return _driver.FindElement(p);
+            case "list_actions": return _driver.ListActions(p);
+            case "perform_action": return _driver.PerformAction(p);
+            case "invoke_element": return _driver.InvokeElement(p);
             case "shutdown": return new Dictionary<string, object> { { "bye", true } };
             default: throw new ToolError("unknown_method", "unknown method '" + method + "'");
         }

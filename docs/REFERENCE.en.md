@@ -22,7 +22,7 @@ Community plugin, not an official DeepSeek product.
 
 ## Install
 
-Requires Windows 10/11, Node.js 22.19+ (22.x) or 24+, and DSH 0.2.2-rc.3 or newer. In Desktop, install the package below from the native Plugins panel. For Web:
+Requires Windows 10/11, Node.js 22.19+ (22.x) or 24+, and DSH 0.2.2-rc.5 or newer. In Desktop, install the package below from the native Plugins panel. For Web:
 
 ```bash
 dsh plugin --profile web add deepseek-computer-use
@@ -32,13 +32,13 @@ Restart the host after installation. This package operates the Windows computer 
 
 ## Use
 
-Start a task that needs a desktop app. Observe the window and controls before acting, and grant access to the intended app for the session. The 17 flat tools and the CUA object bridge cover window discovery, screenshots, mouse and keyboard, UI Automation controls and optional system audio recording.
+Start a task that needs a desktop app. Observe the window and controls before acting, and grant access to the intended app for the session. The 18 flat tools and the `cua` objects cover window discovery, element search, screenshots, mouse and keyboard, UI Automation actions and optional system audio recording. The `cua` objects follow the official DSH CUA interface (`@deepseek-ai/dsh-cua` 0.2.3): Agents on the `ptc` preset drive the raw `cua` tool from their own `run_code`, and other Agents get `cua_run_code` when a TypeScript PTC runtime is mounted.
 
-The native helper uses Windows UI Automation, SendInput and Windows.Graphics.Capture. Cancellation or the end of a turn stops its helper; failed actions require a fresh observation before retrying. Approval-required operations refuse when the host cannot ask. This is not an operating-system sandbox for untrusted applications.
+The native helper uses Windows UI Automation, SendInput and Windows.Graphics.Capture. Cancellation or the end of a turn stops its helper; failed actions require a fresh observation before retrying. Approval-required operations refuse when the host cannot ask. Moving the real pointer on request asks once per session, and `blockSystemInput: true` refuses all real mouse and keyboard input while UI Automation actions keep working. This is not an operating-system sandbox for untrusted applications.
 
 ## Updates
 
-Requires DSH 0.2.2-rc.3 or newer. Update controls sit at the bottom of the Computer Use workbench as well as native plugin details. Checks, release notes and preferences expand in place, with no separate update page or settings menu. Automatic checks are on by default; **automatic installation is off by default**. Only explicit opt-in permits compatible stable updates (compatible minor and patch releases by default, or patch-only) while idle with no unsaved changes. Installation, deferral, ignore and update preferences remain user choices. The plugin does not force a DSH restart or upgrade, and local-source installations stay unchanged.
+Requires DSH 0.2.2-rc.5 or newer. Update controls sit at the bottom of the Computer Use workbench as well as native plugin details. Checks, release notes and preferences expand in place, with no separate update page or settings menu. Automatic checks are on by default; **automatic installation is off by default**. Only explicit opt-in permits compatible stable updates (compatible minor and patch releases by default, or patch-only) while idle with no unsaved changes. Installation, deferral, ignore and update preferences remain user choices. The plugin does not force a DSH restart or upgrade, and local-source installations stay unchanged.
 
 ## Documentation and feedback
 

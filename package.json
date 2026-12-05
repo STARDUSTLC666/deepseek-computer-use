@@ -1,6 +1,6 @@
 {
   "name": "deepseek-computer-use",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "description": "DeepSeek Harness Windows 桌面操作插件：窗口截图、界面控件树、鼠标键盘、会话授权与操作审计。欢迎提交 issues 和 PR.",
   "type": "module",
   "main": "lib/index.js",
@@ -36,8 +36,8 @@
   "scripts": {
     "build": "node lib/build.mjs && node scripts/build-updates.mjs",
     "build:helper": "node lib/build.mjs",
-    "test": "node scripts/build-updates.mjs && node --test test/contracts.test.mjs test/safety.test.mjs test/bridge.test.mjs test/workbench.test.mjs && node test/integration.mjs",
-    "test:contracts": "node --test test/contracts.test.mjs test/safety.test.mjs test/bridge.test.mjs test/workbench.test.mjs",
+    "test": "node scripts/build-updates.mjs && node --test test/contracts.test.mjs test/cua.test.mjs test/safety.test.mjs test/bridge.test.mjs test/workbench.test.mjs && node test/integration.mjs",
+    "test:contracts": "node --test test/contracts.test.mjs test/cua.test.mjs test/safety.test.mjs test/bridge.test.mjs test/workbench.test.mjs",
     "test:harness": "node test/harness.mjs",
     "test:all": "npm test && node test/parity.mjs && node test/parity-js.mjs",
     "test:integration": "node test/integration.mjs"
@@ -62,7 +62,7 @@
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.2.2-rc.3"
+    "dsh": ">=0.2.2-rc.5"
   },
   "keywords": [
     "dsh",

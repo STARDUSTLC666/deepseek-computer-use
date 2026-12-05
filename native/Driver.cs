@@ -51,6 +51,9 @@ public interface IPlatformDriver : IDisposable
     Dictionary<string, object> HitTest(Dictionary<string, object> p);
     Dictionary<string, object> FocusedElement(Dictionary<string, object> p);
     Dictionary<string, object> FindElement(Dictionary<string, object> p);
+    Dictionary<string, object> ListActions(Dictionary<string, object> p);
+    Dictionary<string, object> PerformAction(Dictionary<string, object> p);
+    Dictionary<string, object> InvokeElement(Dictionary<string, object> p);
 }
 
 /// Per-request time budget. Codex sends x-oai-cua-request-budget-ms with every call
@@ -129,6 +132,7 @@ public class WindowsDriver : IPlatformDriver
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr pid);
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint param, IntPtr pv, uint winIni);
+    [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")] static extern bool SystemParametersInfoRef(uint action, uint param, ref uint pv, uint winIni);
     [DllImport("user32.dll")] static extern bool SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
     [DllImport("user32.dll")] static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
     [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hWnd);
@@ -1053,7 +1057,8 @@ public class WindowsDriver : IPlatformDriver
             "screenshot_ids", "budgeted_capture", "uia", "wgc", "wasapi", "relative_coords", "hold_ms",
             "app_icons", "window_geometry_guard", "bounded_screenshot",
             "hit_test", "focused_element", "find_element", "uia_cache", "tree_truncation", "window_identity",
-            "cloak_filter", "elevation_guard", "layout_keys", "launch_policy" }) caps.Add(c);
+            "cloak_filter", "elevation_guard", "layout_keys", "launch_policy",
+            "pattern_actions", "line_scroll", "frame_relative", "foreground_changed", "partial_tree_markers" }) caps.Add(c);
         d["capabilities"] = caps;
         return d;
     }
@@ -1132,11 +1137,11 @@ public class WindowsDriver : IPlatformDriver
         IntPtr h = ResolveWindow(p);
         AssertAppApproved(h);
         AssertNotCloaked(h);
-        bool changed = GetForegroundWindow() != h;
-        Activate(h);
+        bool changed = Activate(h);
         Dictionary<string, object> d = new Dictionary<string, object>();
         d["foregroundChanged"] = changed;
-        d["dispatched"] = true;
+        // Nothing is dispatched for a window that was already in front.
+        d["dispatched"] = changed;
         d["activated"] = true;
         d["window"] = WindowDict(h, PidOf(h), 0);
         return d;
@@ -1149,8 +1154,11 @@ public class WindowsDriver : IPlatformDriver
         IntPtr h = ResolveWindow(p);
         AssertAppApproved(h);
         AssertNotCloaked(h);
-        if (IsIconic(h)) ShowWindow(h, 4); // SW_SHOWNOACTIVATE
-        return new Dictionary<string, object> { { "dispatched", !IsIconic(h) } };
+        bool minimized = IsIconic(h);
+        if (minimized) ShowWindow(h, 4); // SW_SHOWNOACTIVATE
+        // Nothing is dispatched for a window that was already restored.
+        return new Dictionary<string, object> { { "dispatched", minimized && !IsIconic(h) }, { "foregroundChanged", false },
+            { "visible", !IsIconic(h) } };
     }
 
     static uint PidOf(IntPtr h) { uint pid; GetWindowThreadProcessId(h, out pid); return pid; }
@@ -1158,10 +1166,21 @@ public class WindowsDriver : IPlatformDriver
     /// Bring a window to the foreground and PROVE it got there. Input is never
     /// injected into a window that is not foreground: SendInput targets whatever
     /// holds focus, so an unproven activation would type into the user's window.
-    static void Activate(IntPtr h)
+    /// Returns whether the foreground had to change.
+    static bool Activate(IntPtr h)
     {
+        bool changed = GetForegroundWindow() != h;
         if (!EnsureForeground(h))
             throw new ToolError("focus_failed", "could not bring window " + h.ToInt64() + " to the foreground, so the input was refused instead of landing in another window. " + DescribeForeground());
+        return changed;
+    }
+
+    /// Fields every input result carries, in the shape the DSH CUA contract uses.
+    static Dictionary<string, object> Dispatched(Dictionary<string, object> r, bool dispatched, bool foregroundChanged)
+    {
+        r["dispatched"] = dispatched;
+        r["foregroundChanged"] = foregroundChanged;
+        return r;
     }
 
     /// The owned popup (usually a modal dialog) that keeps a disabled window from taking input.
@@ -1782,8 +1801,9 @@ public class WindowsDriver : IPlatformDriver
         try { using (WalkCache().Activate()) kids = el.FindAll(TreeScope.Children, Condition.TrueCondition); }
         catch (Exception)
         {
+            // The DSH CUA markers: rows without an element index that say what is missing.
             snap.HasUnreadableElements = true;
-            if (sb.Length > 0 && sb[sb.Length - 1] == '\n') sb.Insert(sb.Length - 1, " [unreadable children]");
+            sb.Append("[Child list incomplete.]\n");
             return;
         }
 
@@ -1799,7 +1819,12 @@ public class WindowsDriver : IPlatformDriver
                 if (Cached(k, AutomationElement.IsOffscreenProperty) as bool? == true) continue;
                 facts = FactsFromCache(k);
             }
-            catch (Exception) { snap.HasUnreadableElements = true; continue; } // the element vanished during the read
+            catch (Exception) // the element vanished during the read
+            {
+                snap.HasUnreadableElements = true;
+                sb.Append("[One child could not be read.]\n");
+                continue;
+            }
             int[] runtime = Cached(k, AutomationElement.RuntimeIdProperty) as int[];
             if (runtime != null && !snap.RuntimeIds.Add(string.Join(".", runtime))) continue;
             long idx = index++;
@@ -2335,9 +2360,12 @@ public class WindowsDriver : IPlatformDriver
         if (Json.GetBool(p, "relative", false))
         {
             if (!observed) throw new ToolError("SCREENSHOT_REQUIRED", "observe the window before using relative coordinates");
+            // The DSH CUA contract measures relative points on the window bounds that
+            // list_windows reports (the DWM frame); the flat tools use the client area.
+            RECT area = Json.GetString(p, "relative_to") == "frame" ? now.Frame : now.Client;
             return new PointerTarget { Surface = h, Point = new POINT {
-                X = now.Client.Left + RelativeOffset(x, now.Client.Right - now.Client.Left),
-                Y = now.Client.Top + RelativeOffset(y, now.Client.Bottom - now.Client.Top)
+                X = area.Left + RelativeOffset(x, area.Right - area.Left),
+                Y = area.Top + RelativeOffset(y, area.Bottom - area.Top)
             } };
         }
         if (double.IsNaN(x) || double.IsNaN(y))
@@ -2383,10 +2411,10 @@ public class WindowsDriver : IPlatformDriver
 
     static void AssertPointerReady(IntPtr window, PointerTarget target)
     {
+        AssertForegroundInput(window);
         POINT current;
-        if (GetForegroundWindow() != window || !GetPhysicalCursorPos(out current)
-            || current.X != target.Point.X || current.Y != target.Point.Y)
-            throw new ToolError("focus_failed", "the foreground or pointer changed before the action");
+        if (!GetPhysicalCursorPos(out current) || current.X != target.Point.X || current.Y != target.Point.Y)
+            throw new ToolError("input_busy", "the pointer moved before the action; the user may be using the mouse");
         AssertPointOwner(target.Surface, current, "pointer_intercepted_by_foreign_window");
     }
 
@@ -2459,11 +2487,13 @@ public class WindowsDriver : IPlatformDriver
             CheckCancel(p);
             EnsureOverlay(8000);
             ((InvokePattern)invoke).Invoke();
-            return new Dictionary<string, object> { { "clicked", "invoke" }, { "element_index", index } };
+            return Dispatched(new Dictionary<string, object> { { "clicked", "invoke" }, { "element_index", index } }, true, false);
         }
+        if (Json.GetBool(p, "no_pointer", false))
+            throw new ToolError("system_input_blocked", "system input is blocked by the plugin configuration (blockSystemInput), and this click would need the real pointer; use an element that exposes Invoke, or perform_secondary_action / set_value");
 
         if (element == null) ResolvePoint(h, p, "x", "y");
-        Activate(h);
+        bool changed = Activate(h);
         ResolveWindow(p);
         PointerTarget target = element == null ? ResolvePoint(h, p, "x", "y") : ResolveElementPoint(h, element);
         EnsureOverlay(Math.Max(8000, hold * count + 1000));
@@ -2496,10 +2526,10 @@ public class WindowsDriver : IPlatformDriver
             }
         }
         finally { keysReleased = ReleaseModifiers(pressed); }
-        return new Dictionary<string, object> {
+        return Dispatched(new Dictionary<string, object> {
             { "clicked", "pointer" }, { "screenX", target.Point.X }, { "screenY", target.Point.Y },
             { "clickCount", count }, { "releaseVerified", mouseReleased && keysReleased }
-        };
+        }, true, changed);
     }
 
     static PointerTarget ResolveElementPoint(IntPtr h, AutomationElement element)
@@ -2528,22 +2558,23 @@ public class WindowsDriver : IPlatformDriver
         AssertAppApproved(h);
         long index = Json.GetLong(p, "element_index", -1);
         AutomationElement element = index >= 0 ? ElementAt(h, index) : null;
-        bool physical = Json.GetBool(p, "useSystemPointer", false);
+        bool physical = Json.GetBool(p, "useSystemInput", Json.GetBool(p, "useSystemPointer", false));
         PointerTarget target = element == null ? ResolvePoint(h, p, "x", "y") : ResolveElementPoint(h, element);
+        bool changed = false;
         if (physical)
         {
             AssertInputTarget(h);
-            Activate(h);
+            changed = Activate(h);
             ResolveWindow(p);
             target = element == null ? ResolvePoint(h, p, "x", "y") : ResolveElementPoint(h, element);
             EnsureOverlay(8000);
             CheckCancel(p);
             MovePointer(target.Surface, target.Point, "pointer_intercepted_by_foreign_window");
         }
-        return new Dictionary<string, object> {
-            { "dispatched", physical }, { "hoverRoute", physical ? "system-pointer" : "accessibility" },
+        return Dispatched(new Dictionary<string, object> {
+            { "hoverRoute", physical ? "system-pointer" : "accessibility" },
             { "systemPointerMoved", physical }, { "screenX", target.Point.X }, { "screenY", target.Point.Y }
-        };
+        }, physical, changed);
     }
 
     static string NormalizeButton(string b)
@@ -2564,13 +2595,13 @@ public class WindowsDriver : IPlatformDriver
         string key = Json.GetString(p, "key");
         if (string.IsNullOrEmpty(key)) throw new ToolError("bad_request", "press_key requires 'key'");
         AssertInputTarget(h);
-        Activate(h);
+        bool changed = Activate(h);
         ResolveWindow(p);
         EnsureOverlay(8000);
         Chord(h, key, p);
         Dictionary<string, object> r = new Dictionary<string, object>();
         r["pressed"] = key;
-        return r;
+        return Dispatched(r, true, changed);
     }
 
     static readonly Dictionary<string, ushort> KeyMap = BuildKeyMap();
@@ -2593,6 +2624,9 @@ public class WindowsDriver : IPlatformDriver
         m["super_r"] = 0x5C; m["rwin"] = 0x5C;
         m["caps_lock"] = 0x14; m["num_lock"] = 0x90; m["scroll_lock"] = 0x91;
         m["menu"] = 0x5D; m["apps"] = 0x5D; m["print"] = 0x2C; m["pause"] = 0x13;
+        // Names the DSH CUA Windows provider accepts.
+        m["arrowleft"] = 0x25; m["arrowup"] = 0x26; m["arrowright"] = 0x27; m["arrowdown"] = 0x28;
+        m["forwarddelete"] = 0x2E; m["capslock"] = 0x14; m["numlock"] = 0x90; m["scrolllock"] = 0x91; m["printscreen"] = 0x2C;
         // Punctuation keysyms resolve through SymbolKeysyms and the target's keyboard layout.
         for (int i = 1; i <= 24; i++) { m["f" + i] = (ushort)(0x6F + i); }
         // Numpad: both X keysym style (KP_0) and the aliases the API documents.
@@ -2607,6 +2641,7 @@ public class WindowsDriver : IPlatformDriver
         m["kp_divide"] = 0x6F; m["numpad_divide"] = 0x6F; m["kp_slash"] = 0x6F;
         m["kp_decimal"] = 0x6E; m["numpad_decimal"] = 0x6E; m["kp_separator"] = 0x6C;
         m["numpad_enter"] = 0x0D;
+        m["kp_plus"] = 0x6B; m["kp_minus"] = 0x6D; m["kp_period"] = 0x6E;
         return m;
     }
 
@@ -2719,9 +2754,12 @@ public class WindowsDriver : IPlatformDriver
         "super", "super_l", "super_r", "meta", "meta_l", "meta_r", "cmd", "command", "os", "os_l", "os_r"
     };
 
+    /// Activation succeeded earlier, but another window took the foreground while the
+    /// input was being sent. Distinct from focus_failed, where activation was refused.
     static void AssertForegroundInput(IntPtr h)
     {
-        if (GetForegroundWindow() != h) throw new ToolError("focus_failed", "the selected window lost foreground input");
+        if (GetForegroundWindow() != h)
+            throw new ToolError("focus_lost", "the selected window lost the foreground while the input was being sent, so the rest was not sent. " + DescribeForeground());
     }
 
     public Dictionary<string, object> TypeText(Dictionary<string, object> p)
@@ -2733,7 +2771,7 @@ public class WindowsDriver : IPlatformDriver
         string text = Json.GetString(p, "text");
         if (text == null) throw new ToolError("bad_request", "type_text requires 'text'");
         AssertInputTarget(h);
-        Activate(h);
+        bool changed = Activate(h);
         ResolveWindow(p);
         EnsureOverlay(8000);
         for (int i = 0; i < text.Length; i++)
@@ -2750,7 +2788,7 @@ public class WindowsDriver : IPlatformDriver
         }
         Dictionary<string, object> r = new Dictionary<string, object>();
         r["typed"] = (long)text.Length;
-        return r;
+        return Dispatched(r, true, changed);
     }
 
     public Dictionary<string, object> Scroll(Dictionary<string, object> p)
@@ -2760,13 +2798,23 @@ public class WindowsDriver : IPlatformDriver
         IntPtr h = ResolveWindow(p);
         AssertAppApproved(h);
         // Validation first: an invalid call must not activate a window or move the pointer.
-        double scrollY = Json.GetDouble(p, "scrollY", 0);
-        double scrollX = Json.GetDouble(p, "scrollX", 0);
-        if (Math.Abs(scrollX) < 0.0001 && Math.Abs(scrollY) < 0.0001)
-            throw new ToolError("bad_request", "scroll requires a non-zero scrollX or scrollY");
+        int wheelV, wheelH;
+        bool lines = Json.Get(p, "deltaLinesX") != null || Json.Get(p, "deltaLinesY") != null;
+        if (lines) LineWheelData(p, out wheelH, out wheelV);
+        else
+        {
+            double scrollY = Json.GetDouble(p, "scrollY", 0);
+            double scrollX = Json.GetDouble(p, "scrollX", 0);
+            if (Math.Abs(scrollX) < 0.0001 && Math.Abs(scrollY) < 0.0001)
+                throw new ToolError("bad_request", "scroll requires a non-zero scrollX or scrollY");
+            // WHEEL: positive rotates away from the user (content moves up), so scrollY > 0
+            // (scroll down) is negative. HWHEEL: positive tilts right, so scrollX > 0 stays positive.
+            wheelV = (int)(-scrollY * 120);
+            wheelH = (int)(scrollX * 120);
+        }
         AssertInputTarget(h);
         ResolvePoint(h, p, "x", "y");
-        Activate(h);
+        bool changed = Activate(h);
         ResolveWindow(p);
         PointerTarget target = ResolvePoint(h, p, "x", "y");
         EnsureOverlay(8000);
@@ -2774,14 +2822,38 @@ public class WindowsDriver : IPlatformDriver
         MovePointer(target.Surface, target.Point, "pointer_intercepted_by_foreign_window");
         Hold(40, p);
         AssertPointerReady(h, target);
-        if (Math.Abs(scrollY) > 0.0001) SendMouseData(MOUSEEVENTF_WHEEL, (int)(-scrollY * 120));
-        // WHEEL: positive rotates away from the user (content moves up), so scrollY > 0
-        // (scroll down) is negative. HWHEEL: positive tilts right, so scrollX > 0 stays positive.
-        if (Math.Abs(scrollX) > 0.0001) SendMouseData(MOUSEEVENTF_HWHEEL, (int)(scrollX * 120));
+        if (wheelV != 0) SendMouseData(MOUSEEVENTF_WHEEL, wheelV);
+        if (wheelH != 0) SendMouseData(MOUSEEVENTF_HWHEEL, wheelH);
         Dictionary<string, object> r = new Dictionary<string, object>();
         r["scrolled"] = true;
         r["screenX"] = target.Point.X; r["screenY"] = target.Point.Y;
-        return r;
+        r["wheel"] = new int[] { wheelH, wheelV };
+        return Dispatched(r, true, changed);
+    }
+
+    const uint SPI_GETWHEELSCROLLLINES = 0x0068, SPI_GETWHEELSCROLLCHARS = 0x006C, WHEEL_PAGESCROLL = 0xFFFFFFFF;
+
+    /// DSH CUA line deltas: integers -10..10, positive reveals content above or to the
+    /// left. One wheel notch scrolls the user's "lines per notch" setting, so a line is
+    /// 120 / setting wheel units. A page-scroll or zero setting has no line unit.
+    static void LineWheelData(Dictionary<string, object> p, out int horizontal, out int vertical)
+    {
+        double x = Json.GetDouble(p, "deltaLinesX", 0), y = Json.GetDouble(p, "deltaLinesY", 0);
+        if (Math.Truncate(x) != x || Math.Truncate(y) != y || Math.Abs(x) > 10 || Math.Abs(y) > 10 || (x == 0 && y == 0))
+            throw new ToolError("bad_request", "deltaLinesX and deltaLinesY must be integers from -10 to 10, at least one of them nonzero");
+        horizontal = vertical = 0;
+        if (y != 0) vertical = WheelUnits(SPI_GETWHEELSCROLLLINES, "lines", y);
+        // HWHEEL positive scrolls right, which reveals content to the right: invert it.
+        if (x != 0) horizontal = WheelUnits(SPI_GETWHEELSCROLLCHARS, "characters", -x);
+    }
+
+    static int WheelUnits(uint setting, string what, double delta)
+    {
+        uint perNotch = 0;
+        if (!SystemParametersInfoRef(setting, 0, ref perNotch, 0) || perNotch == 0 || perNotch == WHEEL_PAGESCROLL)
+            throw new ToolError("UNSUPPORTED", "the Windows wheel setting scrolls by page or by zero " + what + ", so line deltas have no meaning; use the scroll tool's scrollX / scrollY notches");
+        int units = (int)Math.Round(delta * 120.0 / perNotch);
+        return units != 0 ? units : (delta > 0 ? 1 : -1);
     }
 
     public Dictionary<string, object> Drag(Dictionary<string, object> p)
@@ -2790,13 +2862,13 @@ public class WindowsDriver : IPlatformDriver
         AssertUnlocked();
         IntPtr h = ResolveWindow(p);
         AssertAppApproved(h);
-        if (!Json.GetBool(p, "useSystemPointer", true))
+        if (!Json.GetBool(p, "useSystemInput", Json.GetBool(p, "useSystemPointer", true)))
             throw new ToolError("ACCESSIBILITY_DRAG_UNAVAILABLE", "Windows UI Automation has no generic drag action; request the system pointer");
         List<ushort> modifiers = Modifiers(p);
         AssertInputTarget(h);
         ResolvePoint(h, p, "from_x", "from_y");
         ResolvePoint(h, p, "to_x", "to_y");
-        Activate(h);
+        bool changed = Activate(h);
         ResolveWindow(p);
         PointerTarget from = ResolvePoint(h, p, "from_x", "from_y");
         PointerTarget to = ResolvePoint(h, p, "to_x", "to_y");
@@ -2822,7 +2894,7 @@ public class WindowsDriver : IPlatformDriver
             for (int i = 1; i <= steps; i++)
             {
                 CheckCancel(p);
-                if (GetForegroundWindow() != h) throw new ToolError(intercepted, "foreground changed during dragging");
+                AssertForegroundInput(h);
                 POINT point = new POINT {
                     X = from.Point.X + (to.Point.X - from.Point.X) * i / steps,
                     Y = from.Point.Y + (to.Point.Y - from.Point.Y) * i / steps
@@ -2848,7 +2920,7 @@ public class WindowsDriver : IPlatformDriver
         r["dragged"] = true;
         r["from"] = new int[] { from.Point.X, from.Point.Y };
         r["to"] = new int[] { to.Point.X, to.Point.Y };
-        return r;
+        return Dispatched(r, true, changed);
     }
 
     public Dictionary<string, object> SetValue(Dictionary<string, object> p)
@@ -2865,13 +2937,30 @@ public class WindowsDriver : IPlatformDriver
         AssertInputTarget(h);
         AutomationElement el = ElementAt(h, elementIndex);
         object pattern;
-        if (!el.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
-            throw new ToolError("pattern_unavailable", "element [" + elementIndex + "] does not expose the Value pattern; use click + type_text instead");
-        ((ValuePattern)pattern).SetValue(value);
+        if (el.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
+        {
+            ValuePattern setter = (ValuePattern)pattern;
+            if (setter.Current.IsReadOnly)
+                throw new ToolError("pattern_unavailable", "element [" + elementIndex + "] has a read-only value");
+            setter.SetValue(value);
+        }
+        else if (el.TryGetCurrentPattern(RangeValuePattern.Pattern, out pattern))
+        {
+            // Sliders, spinners and progress-like controls take a number within their range.
+            RangeValuePattern range = (RangeValuePattern)pattern;
+            double number;
+            if (!double.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out number)
+                || double.IsNaN(number) || double.IsInfinity(number))
+                throw new ToolError("bad_request", "element [" + elementIndex + "] is a range control and needs a finite number");
+            if (range.Current.IsReadOnly || number < range.Current.Minimum || number > range.Current.Maximum)
+                throw new ToolError("pattern_unavailable", "element [" + elementIndex + "] accepts values from " + range.Current.Minimum + " to " + range.Current.Maximum);
+            range.SetValue(number);
+        }
+        else throw new ToolError("pattern_unavailable", "element [" + elementIndex + "] does not expose the Value or RangeValue pattern; use click + type_text instead");
         Dictionary<string, object> r = new Dictionary<string, object>();
         r["valueSet"] = true;
         r["element_index"] = elementIndex;
-        return r;
+        return Dispatched(r, true, false);
     }
 
     public Dictionary<string, object> PerformSecondaryAction(Dictionary<string, object> p)
@@ -2921,7 +3010,219 @@ public class WindowsDriver : IPlatformDriver
         Dictionary<string, object> r = new Dictionary<string, object>();
         r["performed"] = action;
         r["element_index"] = elementIndex;
+        return Dispatched(r, true, false);
+    }
+
+    // ---- DSH CUA Pattern.Action operations ----
+    // Names follow the DSH Windows provider: "<Pattern>.<Method>", case-sensitive.
+    // The table holds the operations this helper performs; query methods are not actions.
+    sealed class PatternOperation
+    {
+        public AutomationPattern Pattern;
+        public string Name;
+        public string Argument; // null, "string", "number", "scrollAmount", "scrollPair", "percentPair", "visualState", "point", "size"
+    }
+
+    static readonly PatternOperation[] PatternOperations = {
+        Op(InvokePattern.Pattern, "Invoke.Invoke", null),
+        Op(TogglePattern.Pattern, "Toggle.Toggle", null),
+        Op(SelectionItemPattern.Pattern, "SelectionItem.Select", null),
+        Op(SelectionItemPattern.Pattern, "SelectionItem.AddToSelection", null),
+        Op(SelectionItemPattern.Pattern, "SelectionItem.RemoveFromSelection", null),
+        Op(ExpandCollapsePattern.Pattern, "ExpandCollapse.Expand", null),
+        Op(ExpandCollapsePattern.Pattern, "ExpandCollapse.Collapse", null),
+        Op(ScrollItemPattern.Pattern, "ScrollItem.ScrollIntoView", null),
+        Op(ValuePattern.Pattern, "Value.SetValue", "string"),
+        Op(RangeValuePattern.Pattern, "RangeValue.SetValue", "number"),
+        Op(ScrollPattern.Pattern, "Scroll.Scroll", "scrollPair"),
+        Op(ScrollPattern.Pattern, "Scroll.ScrollHorizontal", "scrollAmount"),
+        Op(ScrollPattern.Pattern, "Scroll.ScrollVertical", "scrollAmount"),
+        Op(ScrollPattern.Pattern, "Scroll.SetScrollPercent", "percentPair"),
+        Op(TransformPattern.Pattern, "Transform.Move", "point"),
+        Op(TransformPattern.Pattern, "Transform.Resize", "size"),
+        Op(WindowPattern.Pattern, "Window.SetWindowVisualState", "visualState"),
+    };
+
+    static PatternOperation Op(AutomationPattern pattern, string name, string argument)
+    {
+        return new PatternOperation { Pattern = pattern, Name = name, Argument = argument };
+    }
+
+    static PatternOperation FindOperation(string name)
+    {
+        foreach (PatternOperation op in PatternOperations) if (op.Name == name) return op;
+        return null;
+    }
+
+    public Dictionary<string, object> ListActions(Dictionary<string, object> p)
+    {
+        CheckCancel(p);
+        AssertUnlocked();
+        IntPtr h = ResolveWindow(p);
+        AssertAppApproved(h);
+        long elementIndex = Json.GetLong(p, "element_index", -1);
+        if (elementIndex < 0) throw new ToolError("bad_request", "list_actions requires 'element_index'");
+        AutomationElement el = ElementAt(h, elementIndex);
+        HashSet<int> supported = new HashSet<int>();
+        try { foreach (AutomationPattern pattern in el.GetSupportedPatterns()) supported.Add(pattern.Id); }
+        catch (ElementNotAvailableException) { throw new ToolError("stale_snapshot", "element [" + elementIndex + "] is no longer available; observe the window again"); }
+        List<object> names = new List<object>();
+        foreach (PatternOperation op in PatternOperations) if (supported.Contains(op.Pattern.Id)) names.Add(op.Name);
+        Dictionary<string, object> r = new Dictionary<string, object>();
+        r["actions"] = names;
+        r["element_index"] = elementIndex;
         return r;
+    }
+
+    public Dictionary<string, object> PerformAction(Dictionary<string, object> p)
+    {
+        CheckCancel(p);
+        AssertUnlocked();
+        IntPtr h = ResolveWindow(p);
+        AssertAppApproved(h);
+        long elementIndex = Json.GetLong(p, "element_index", -1);
+        string name = Json.GetString(p, "action");
+        if (elementIndex < 0 || string.IsNullOrEmpty(name)) throw new ToolError("bad_request", "perform_action requires 'element_index' and 'action'");
+        PatternOperation op = FindOperation(name);
+        if (op == null) throw new ToolError("bad_action", "unknown action '" + name + "'; use a Pattern.Action name from listActions, such as Invoke.Invoke");
+        object argument = Json.Get(p, "argument");
+        AssertInputTarget(h);
+        AutomationElement el = ElementAt(h, elementIndex);
+        object pattern;
+        if (!el.TryGetCurrentPattern(op.Pattern, out pattern))
+            throw new ToolError("action_unavailable", "element [" + elementIndex + "] does not expose " + name);
+        EnsureOverlay(8000);
+        CheckCancel(p);
+        try { RunOperation(op, pattern, argument); }
+        catch (ArgumentException ex) { throw new ToolError("bad_request", "the control rejected the argument for " + name + ": " + ex.Message); }
+        catch (ElementNotEnabledException) { throw new ToolError("action_failed", "element [" + elementIndex + "] is disabled"); }
+        catch (InvalidOperationException ex) { throw new ToolError("action_failed", "the control could not complete " + name + " in its current state (" + ex.Message + "); observe it again before further input"); }
+        Dictionary<string, object> r = new Dictionary<string, object>();
+        r["performed"] = name;
+        r["element_index"] = elementIndex;
+        return Dispatched(r, true, false);
+    }
+
+    /// The element's default action without pointer input: Invoke, else select, else toggle.
+    public Dictionary<string, object> InvokeElement(Dictionary<string, object> p)
+    {
+        CheckCancel(p);
+        AssertUnlocked();
+        IntPtr h = ResolveWindow(p);
+        AssertAppApproved(h);
+        long elementIndex = Json.GetLong(p, "element_index", -1);
+        if (elementIndex < 0) throw new ToolError("bad_request", "invoke_element requires 'element_index'");
+        AssertInputTarget(h);
+        AutomationElement el = ElementAt(h, elementIndex);
+        EnsureOverlay(8000);
+        CheckCancel(p);
+        object pattern;
+        string performed = null;
+        if (el.TryGetCurrentPattern(InvokePattern.Pattern, out pattern)) { ((InvokePattern)pattern).Invoke(); performed = "Invoke.Invoke"; }
+        else if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern)) { ((SelectionItemPattern)pattern).Select(); performed = "SelectionItem.Select"; }
+        else if (el.TryGetCurrentPattern(TogglePattern.Pattern, out pattern)) { ((TogglePattern)pattern).Toggle(); performed = "Toggle.Toggle"; }
+        Dictionary<string, object> r = new Dictionary<string, object>();
+        r["element_index"] = elementIndex;
+        if (performed != null) r["performed"] = performed;
+        return Dispatched(r, performed != null, false);
+    }
+
+    static void RunOperation(PatternOperation op, object pattern, object argument)
+    {
+        switch (op.Name)
+        {
+            case "Invoke.Invoke": ((InvokePattern)pattern).Invoke(); return;
+            case "Toggle.Toggle": ((TogglePattern)pattern).Toggle(); return;
+            case "SelectionItem.Select": ((SelectionItemPattern)pattern).Select(); return;
+            case "SelectionItem.AddToSelection": ((SelectionItemPattern)pattern).AddToSelection(); return;
+            case "SelectionItem.RemoveFromSelection": ((SelectionItemPattern)pattern).RemoveFromSelection(); return;
+            case "ExpandCollapse.Expand": ((ExpandCollapsePattern)pattern).Expand(); return;
+            case "ExpandCollapse.Collapse": ((ExpandCollapsePattern)pattern).Collapse(); return;
+            case "ScrollItem.ScrollIntoView": ((ScrollItemPattern)pattern).ScrollIntoView(); return;
+            case "Value.SetValue":
+                if (!(argument is string)) throw new ArgumentException("pass a string");
+                if (((ValuePattern)pattern).Current.IsReadOnly) throw new InvalidOperationException("the value is read-only");
+                ((ValuePattern)pattern).SetValue((string)argument);
+                return;
+            case "RangeValue.SetValue": ((RangeValuePattern)pattern).SetValue(FiniteArgument(argument, "pass a finite number")); return;
+            case "Scroll.Scroll":
+            {
+                Dictionary<string, object> pair = ObjectArgument(argument, "horizontalAmount", "verticalAmount");
+                ((ScrollPattern)pattern).Scroll(ScrollAmountOf(pair["horizontalAmount"]), ScrollAmountOf(pair["verticalAmount"]));
+                return;
+            }
+            case "Scroll.ScrollHorizontal": ((ScrollPattern)pattern).ScrollHorizontal(ScrollAmountOf(argument)); return;
+            case "Scroll.ScrollVertical": ((ScrollPattern)pattern).ScrollVertical(ScrollAmountOf(argument)); return;
+            case "Scroll.SetScrollPercent":
+            {
+                Dictionary<string, object> pair = ObjectArgument(argument, "horizontalPercent", "verticalPercent");
+                ((ScrollPattern)pattern).SetScrollPercent(PercentOf(pair["horizontalPercent"]), PercentOf(pair["verticalPercent"]));
+                return;
+            }
+            case "Transform.Move":
+            {
+                Dictionary<string, object> point = ObjectArgument(argument, "x", "y");
+                ((TransformPattern)pattern).Move(FiniteArgument(point["x"], "x must be finite"), FiniteArgument(point["y"], "y must be finite"));
+                return;
+            }
+            case "Transform.Resize":
+            {
+                Dictionary<string, object> size = ObjectArgument(argument, "width", "height");
+                double width = FiniteArgument(size["width"], "width must be finite"), height = FiniteArgument(size["height"], "height must be finite");
+                if (width <= 0 || height <= 0) throw new ArgumentException("width and height must be positive");
+                ((TransformPattern)pattern).Resize(width, height);
+                return;
+            }
+            case "Window.SetWindowVisualState":
+            {
+                string state = argument as string;
+                WindowVisualState visual;
+                if (state == "Normal") visual = WindowVisualState.Normal;
+                else if (state == "Maximized") visual = WindowVisualState.Maximized;
+                else if (state == "Minimized") visual = WindowVisualState.Minimized;
+                else throw new ArgumentException("pass Normal, Maximized or Minimized");
+                ((WindowPattern)pattern).SetWindowVisualState(visual);
+                return;
+            }
+        }
+        throw new ArgumentException("unsupported action");
+    }
+
+    static double FiniteArgument(object value, string message)
+    {
+        if (!(value is double || value is long || value is int)) throw new ArgumentException(message);
+        double number = Convert.ToDouble(value, System.Globalization.CultureInfo.InvariantCulture);
+        if (double.IsNaN(number) || double.IsInfinity(number)) throw new ArgumentException(message);
+        return number;
+    }
+
+    static double PercentOf(object value)
+    {
+        double number = FiniteArgument(value, "pass a scroll percentage from 0 to 100, or -1 to leave that axis unchanged");
+        if (number != ScrollPattern.NoScroll && (number < 0 || number > 100))
+            throw new ArgumentException("pass a scroll percentage from 0 to 100, or -1 to leave that axis unchanged");
+        return number;
+    }
+
+    static ScrollAmount ScrollAmountOf(object value)
+    {
+        switch (value as string)
+        {
+            case "LargeDecrement": return ScrollAmount.LargeDecrement;
+            case "SmallDecrement": return ScrollAmount.SmallDecrement;
+            case "NoAmount": return ScrollAmount.NoAmount;
+            case "LargeIncrement": return ScrollAmount.LargeIncrement;
+            case "SmallIncrement": return ScrollAmount.SmallIncrement;
+        }
+        throw new ArgumentException("pass LargeDecrement, SmallDecrement, NoAmount, LargeIncrement or SmallIncrement");
+    }
+
+    static Dictionary<string, object> ObjectArgument(object value, string first, string second)
+    {
+        Dictionary<string, object> map = value as Dictionary<string, object>;
+        if (map == null || map.Count != 2 || !map.ContainsKey(first) || !map.ContainsKey(second))
+            throw new ArgumentException("pass an object with exactly " + first + " and " + second);
+        return map;
     }
 
     // ---- element queries: approval labels and search ----

@@ -61,7 +61,7 @@ async function probe(ctx, config) {
   });
   const appAnswerer = ctx.on('user-questions/request', (request, next) => {
     const question = request.questions[0];
-    if (question?.id !== 'computer-use-app') return next();
+    if (question?.id !== 'cua-app-access') return next();
     appApprovals.push(request.agent);
     return { answers: [{ id: question.id, selected: [question.intent.approve] }] };
   }, { prepend: true });

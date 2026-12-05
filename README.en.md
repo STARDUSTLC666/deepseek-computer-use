@@ -4,7 +4,7 @@
 
 > **Let DeepSeek Harness observe and automate Windows apps strictly within your approval.**
 
-Windows 10/11 desktop automation plugin & native **Computer Use** sidebar workbench for DeepSeek Harness (`>=0.2.2-rc.3`) with UIA control trees, DPI-guarded coordinates, per-app consent, audit logs, and hot-reload teardown.
+Windows 10/11 desktop automation plugin & native **Computer Use** sidebar workbench for DeepSeek Harness (`>=0.2.2-rc.5`) with UIA control trees, DPI-guarded coordinates, per-app consent, audit logs, and hot-reload teardown.
 
 [![npm](https://img.shields.io/npm/v/deepseek-computer-use.svg)](https://www.npmjs.com/package/deepseek-computer-use) [![downloads](https://raw.githubusercontent.com/STARDUSTLC666/dsh-suite/npm-downloads/assets/dsh-computer-use-downloads.svg)](https://www.npmjs.com/package/deepseek-computer-use) [![total downloads](https://raw.githubusercontent.com/STARDUSTLC666/dsh-suite/npm-downloads/assets/dsh-computer-use-total-downloads.svg)](https://www.npmjs.com/package/deepseek-computer-use)
 
@@ -23,7 +23,7 @@ Windows 10/11 desktop automation plugin & native **Computer Use** sidebar workbe
 | :--- | :--- |
 | **Computer Use Workbench** | Inspect window snapshots, numbered UIA controls, and capture timings side by side across 4 layouts sharing Suite themes, with 1-click consent revocation |
 | **DPI-Safe Capture & Input** | Full/cropped (`region`) screenshots or text-only UIA mode; relative client-area thousandths (`0..999`) track movement and return `WINDOW_CHANGED` on resize/DPI shift |
-| **17 Tools + TS PTC Bridge** | Default `hybrid` mode exposes 17 flat tools + CUA objects (`hybrid`/`tools`/`cua`), plus `cua_run_code` when TypeScript PTC is active |
+| **18 Tools + DSH CUA Interface** | Default `hybrid` mode exposes 18 flat tools plus `cua` objects aligned with the official DSH CUA interface (`hybrid`/`tools`/`cua`); Agents on the `ptc` preset drive `cua` from their own `run_code`, others get `cua_run_code` when TypeScript PTC is mounted |
 | **Granular Consent & Audit** | Grant session, persistent, or denied access per app; full action audit trail and instant helper/cursor teardown on cancellation |
 
 ### Direct Slash Commands
@@ -43,7 +43,7 @@ Open **Plugins** in the Windows 10/11 DSH desktop app and install `deepseek-comp
 dsh plugin --profile desktop add deepseek-computer-use
 ```
 
-For the web profile, replace `desktop` with `web` and restart DSH. Requires DSH `>=0.2.2-rc.3` (standalone companion plugin, not bundled in `dsh-suite`).
+For the web profile, replace `desktop` with `web` and restart DSH. Requires DSH `>=0.2.2-rc.5` (standalone companion plugin, not bundled in `dsh-suite`).
 
 ## Start using it
 

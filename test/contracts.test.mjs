@@ -263,8 +263,16 @@ test('profile grants persist, revocation invalidates old handles, and retry does
   let prompts = 0;
   const ctx = { profileContext: { dir }, userQuestions: { ask: async request => {
     prompts++;
-    assert.equal(request.questions[0].intent.kind, 'approval');
-    return { answers: [{ id: 'computer-use-app', selected: [choice] }] };
+    const [question] = request.questions;
+    // The DSH CUA consent question: same id, labels and intent.
+    assert.equal(question.id, 'cua-app-access');
+    assert.equal(question.question, 'Allow computer use to launch if needed, read, capture, and control fixture?');
+    assert.deepEqual(question.options.map(option => option.label), ['Allow for this session', 'Deny', 'Always allow']);
+    assert.deepEqual([question.intent.kind, question.intent.approve, question.intent.reject, question.intent.always],
+      ['approval', 'Allow for this session', 'Deny', 'Always allow']);
+    assert.equal(question.intent.subject.name, 'fixture');
+    assert.ok(question.intent.display.question.zh && question.intent.display.detail.en.includes('fixture.exe'));
+    return { answers: [{ id: question.id, selected: [choice] }] };
   } } };
   const control = () => assert.fail('grant listing must not start the native helper');
   const access = createAccess(ctx, config, { control });
@@ -280,7 +288,7 @@ test('profile grants persist, revocation invalidates old handles, and retry does
   const cua = connectCua(() => args => installed.raw.execute(args, execution));
   const app = await cua.getApp(window.app.id);
   const handle = await app.getWindow(window.id);
-  assert.equal((await handle.getAccessibilityTree()).tree, 'fixture');
+  assert.equal(await handle.getAccessibilityTree(), 'fixture');
   const reload = createAccess(ctx, config, { control });
   assert.equal((await reload.applications()).savedGrants[0].id, window.app.id);
   const binding = access.bind(window.app, execution);
@@ -290,10 +298,12 @@ test('profile grants persist, revocation invalidates old handles, and retry does
   await assert.rejects(app.getWindows(), { code: 'APP_ACCESS_REVOKED' });
   await assert.rejects(handle.getAccessibilityTree(), { code: 'APP_ACCESS_REVOKED' });
   assert.deepEqual((await reload.applications()).savedGrants, []);
-  choice = 'Refuse';
-  await assert.rejects(cua.getApp(window.app.id), { code: 'approval_denied' });
+  choice = 'Deny';
+  await assert.rejects(cua.getApp(window.app.id), { code: 'APP_ACCESS_DENIED', legacyCode: 'approval_denied' });
   assert.equal((await reload.applications()).refusedApplications.length, 1);
-  await assert.rejects(cua.getApp(window.app.id), { code: 'approval_denied' });
+  // A saved refusal answers without asking again, and the flat tools keep the plugin code.
+  await assert.rejects(cua.getApp(window.app.id), { code: 'APP_ACCESS_DENIED' });
+  await assert.rejects(access.ensure(window.app, execution), { code: 'approval_denied' });
   assert.equal(prompts, 2);
   await access.retryApproval(window.app.id);
   assert.deepEqual((await access.applications()).refusedApplications, []);

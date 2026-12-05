@@ -4,7 +4,7 @@
 
 > **让 DeepSeek Harness 在明确授权范围内观察并操作 Windows 桌面应用。**
 
-Windows 10/11 桌面自动化插件与原生 **「电脑控制」工作台**（DSH `>=0.2.2-rc.3`）：提供窗口截图、UIA 控件树、千分比精准键鼠、会话级应用授权、操作审计与热重载进程回收。
+Windows 10/11 桌面自动化插件与原生 **「电脑控制」工作台**（DSH `>=0.2.2-rc.5`）：提供窗口截图、UIA 控件树、千分比精准键鼠、会话级应用授权、操作审计与热重载进程回收。
 
 [![npm](https://img.shields.io/npm/v/deepseek-computer-use.svg)](https://www.npmjs.com/package/deepseek-computer-use) [![downloads](https://raw.githubusercontent.com/STARDUSTLC666/dsh-suite/npm-downloads/assets/dsh-computer-use-downloads.svg)](https://www.npmjs.com/package/deepseek-computer-use) [![total downloads](https://raw.githubusercontent.com/STARDUSTLC666/dsh-suite/npm-downloads/assets/dsh-computer-use-total-downloads.svg)](https://www.npmjs.com/package/deepseek-computer-use)
 
@@ -23,7 +23,7 @@ Windows 10/11 桌面自动化插件与原生 **「电脑控制」工作台**（D
 | :--- | :--- |
 | **「电脑控制」原生工作台** | 并排查看窗口快照、编号 UIA 控件树与抓屏耗时；提供 4 种布局并与 Suite 共用皮肤，随时管理与撤销应用授权 |
 | **精准观测与防漂移键鼠** | 支持窗口/局部区域（`region`）截图与纯文本 UIA 模式；指针支持客户区千分比相对坐标（`0..999`），窗口缩放或 DPI 变化时返回 `WINDOW_CHANGED` 防误点 |
-| **17 工具 + TS PTC 编排** | 默认混合模式暴露 17 个平铺工具与 CUA 对象桥接（`exposeMode`: `hybrid`/`tools`/`cua`），已挂载 TS PTC 时支持 `cua_run_code` |
+| **18 工具 + DSH CUA 接口** | 默认混合模式暴露 18 个平铺工具与按官方 DSH CUA 接口对齐的 `cua` 对象（`exposeMode`: `hybrid`/`tools`/`cua`）；`ptc` 预设的 Agent 用自己的 `run_code` 驱动 `cua`，其他 Agent 在挂载 TS PTC 时使用 `cua_run_code` |
 | **会话授权与即时中断** | 按应用细粒度选择本会话允许、始终允许或拒绝；全流程保留操作审计，取消任务即刻终止原生 Helper 并恢复系统光标 |
 
 ### 直控斜杠命令
@@ -43,7 +43,7 @@ Windows 10/11 桌面自动化插件与原生 **「电脑控制」工作台**（D
 dsh plugin --profile desktop add deepseek-computer-use
 ```
 
-网页版将 `desktop` 改为 `web`，安装后重启 DSH。宿主要求：`>=0.2.2-rc.3`（独立配套插件，不在 `dsh-suite` 18 件套内）。
+网页版将 `desktop` 改为 `web`，安装后重启 DSH。宿主要求：`>=0.2.2-rc.5`（独立配套插件，不在 `dsh-suite` 18 件套内）。
 
 ## 开始使用
 

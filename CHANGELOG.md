@@ -1,5 +1,37 @@
 # 更新记录
 
+## 0.4.0 (2026-12-06)
+
+- 新增 `find_element`：按名称、控件类型或 AutomationId 搜索整个窗口的控件树，匹配项直接获得元素编号；带 `timeout_ms` 时等待控件出现，或用 `until: "disappear"` 等它消失。控件树被 `maxElements` / `max_depth` 截断时会明确提示。
+- 坐标点击现在按指针下的控件判断是否需要审批；回车、空格和带换行的输入按焦点控件判断。经典对话框里的「确定」「是」还会结合对话框标题和提示文字判断，例如“确定删除？”会先审批。
+- `launch_app` 只启动窗口程序（完整路径或 `notepad` 这类程序名）、`list_apps` 的应用 ID，以及 http / https / mailto / ms-settings 链接；脚本、快捷方式、安装包、控制台程序和 mshta、wscript、rundll32 等宿主程序一律拒绝。审批前先由 helper 解析目标，审批提示写明实际要运行的程序。
+- 硬拒绝改为按程序名和整词匹配，“reset.txt”“运行报告.docx”“Bookkeeper.xlsx”这类标题不再被误拦。应用自己的对话框（另存为、确认框）可以操作；资源管理器的「运行」对话框、凭据提示和 UAC 仍然拒绝，并新增开始菜单、Windows 搜索、任务管理器、注册表编辑器等启动面。
+- 修复 PrintWindow 截图相对窗口偏移约 7px、DPI 虚拟化窗口按错误比例裁切、深色窗口被当成黑边裁掉；水平滚轮方向修正；`press_key` 的 `question`、`plus` 等符号键按目标窗口的键盘布局补上 Shift。
+- UWP 应用按 AUMID 识别，不再统一显示为 ApplicationFrameHost；隐藏（cloaked）窗口不再列出，操作时返回 `window_cloaked`；以管理员身份运行的窗口拒绝输入并返回 `target_elevated`；被模态对话框禁用的窗口会指出挡住它的对话框；锁屏界面在前台时按锁定处理。
+- 性能：进程信息改用轻量查询，`list_windows` 在测试机上从 33–50ms 降到 1–4ms；UIA 控件树通过 CacheRequest 批量读取。
+- Helper 协议升级到 v4。
+- `cua` 对齐官方 DSH CUA 接口（`@deepseek-ai/dsh-cua` 0.2.3）：方法名、`{ method, params }` 原始请求、字符串 `windowId`、`snapshotId`、动作返回 `{ dispatched, foregroundChanged }`、截图像素与窗口框千分比坐标、按行滚动，并新增 `findApps`、`listActions`、`performAction`、`invoke`、`getActionSchema` 等方法；原始请求按 Schema 逐字段校验。0.3.x 的调用形式仍然兼容。
+- 不兼容变更：程序里的 `window.getAccessibilityTree()` 现在直接返回控件树文本，不再返回带 `tree` / `elements` 的对象。
+- `cua` 的错误改用 DSH CUA 错误码（如 `STALE_SNAPSHOT`、`OBSERVATION_REQUIRED`、`WINDOW_OBSCURED`、`APP_ACCESS_DENIED`），插件原错误码保留在 `legacyCode`；平铺工具的错误码不变。
+- 应用授权问题改用官方问题 ID `cua-app-access`，选项为「本会话允许 / 拒绝 / 始终允许」；关闭询问返回 `approval_denied` 且不记录决定，子任务返回 `approval_unavailable`。显式移动真实指针改为每个会话只问一次（`cua-system-input`），参数改名 `useSystemInput`、配置改名 `requireSystemInputApproval`，旧名仍可用。
+- 新增配置 `blockSystemInput`（拒绝所有真实键鼠输入，只保留观测与 UIA 动作）、`agentPreset`（`ptc` 预设的 Agent 拿到原始 `cua`，其他 Agent 拿到 `cua_run_code`，与官方按 Agent 注册的规则一致）和 `maxAppMatches`。
+- `perform_secondary_action` 接受 `ExpandCollapse.Expand` 这类 Pattern.Action 名称和参数。输入途中窗口失去前台时停止发送并报 `focus_lost`，用户正在用鼠标时报 `input_busy`；输入前就被策略拒绝的请求不再清空观测。
+- 提供 `cuaAccess` 与 `cuaPrograms` 服务；DSH 0.2.3-alpha 的提示段退役、run_code 图片与 PTC 状态丢失通知按探测启用。宿主要求提高到 DSH `>=0.2.2-rc.5`。
+- Add `find_element`: search a window's whole accessibility tree by name, control type or AutomationId; matches get element indexes, and `timeout_ms` / `until: "disappear"` wait for UI to appear or go away. Truncated trees now say so.
+- Pixel clicks are judged by the control under the pointer, and Enter, Space and typed newlines by the focused control; OK / Yes in a classic dialog is also judged by the dialog's title and message.
+- `launch_app` starts windowed programs, app ids from `list_apps`, and http, https, mailto or ms-settings links only. Scripts, shortcuts, installers, console programs and script hosts are refused, and the approval prompt names the program that would run.
+- Hard deny matches program names and whole words, so titles such as "reset.txt" no longer trip it. App dialogs are reachable; the Explorer Run dialog, credential prompts and UAC stay denied, and the Start menu, Windows Search, Task Manager and Registry Editor are added.
+- Fix PrintWindow captures that were about 7px off the window, DPI-virtualized crops, dark windows cropped as black borders, the reversed horizontal wheel, and punctuation keys that lost Shift.
+- Identify packaged apps by AUMID, skip cloaked windows (`window_cloaked`), refuse input to elevated windows (`target_elevated`), name the dialog that blocks a disabled window, and treat the lock screen curtain as locked.
+- `list_windows` went from 33-50 ms to 1-4 ms on the test machine; the UI Automation walk reads through a CacheRequest. Helper protocol v4.
+- `cua` follows the official DSH CUA interface (`@deepseek-ai/dsh-cua` 0.2.3): method names, raw `{ method, params }` requests, string `windowId`, `snapshotId`, `{ dispatched, foregroundChanged }` action results, screenshot-pixel and frame-thousandth coordinates, line scrolling, and the new `findApps`, `listActions`, `performAction`, `invoke` and `getActionSchema`. Raw requests are checked field by field against the schema. 0.3.x call forms still work.
+- Breaking: `window.getAccessibilityTree()` in a program now returns the tree text instead of an object with `tree` / `elements`.
+- `cua` errors carry DSH CUA codes (`STALE_SNAPSHOT`, `OBSERVATION_REQUIRED`, `WINDOW_OBSCURED`, `APP_ACCESS_DENIED` …) with the plugin code in `legacyCode`; flat-tool codes are unchanged.
+- The application access question uses the official id `cua-app-access` with "Allow for this session / Deny / Always allow"; a dismissed question returns `approval_denied` without recording a decision, and a subagent gets `approval_unavailable`. An explicit real-pointer move asks once per session (`cua-system-input`); the parameter is now `useSystemInput` and the setting `requireSystemInputApproval`, and the old names still work.
+- New settings: `blockSystemInput` refuses all real mouse and keyboard input and keeps observation and UI Automation actions; `agentPreset` gives Agents on the `ptc` preset the raw `cua` tool and other Agents `cua_run_code`, as the official provider does; `maxAppMatches` caps `findApps`.
+- `perform_secondary_action` accepts Pattern.Action names such as `ExpandCollapse.Expand` with an argument. Input stops with `focus_lost` when the window loses the foreground and fails with `input_busy` while the user is using the mouse; refusals raised before any input no longer discard observations.
+- Provide the `cuaAccess` and `cuaPrograms` services; prompt-section retirement, run_code images and the PTC state-lost notice of DSH 0.2.3-alpha are enabled when the host offers them. Requires DSH `>=0.2.2-rc.5`.
+
 ## 0.3.4 (2026-11-28)
 
 - 更新详情页现在会保留较新检查的结果，慢轮询返回时不再把版本或任务状态退回旧值。

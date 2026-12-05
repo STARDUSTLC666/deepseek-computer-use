@@ -184,11 +184,22 @@ try {
   const cua = connectCua(() => request => tools.get('cua').execute(request, {}));
   const apps = await cua.listApps();
   const app = await cua.getApp(apps.find(app => app.id === target.app.id).id);
-  const win = await app.getWindow((await app.getWindows())[0].id);
+  const [cuaWindow] = await app.getWindows();
+  const win = await app.getWindow(cuaWindow.windowId);
   const tree = await win.getAccessibilityTree({ details: true, maxDepth: 8 });
-  assert.ok(tree.elements.some(element => element.role === 'Edit'));
+  assert.match(tree, /\bEdit\b/);
   const crop = await win.getScreenshot({ region: { x: 20, y: 12, width: 80, height: 60 } });
   assert.ok(crop.attachmentId && crop.screenshotId);
+  // DSH CUA points: thousandths of the window frame, resolved without moving the real pointer.
+  const center = await win.mouseMove([500, 500], { relative: true });
+  assert.equal(center.systemPointerMoved, false);
+  const cuaFrame = cuaWindow.bounds;
+  assert.ok(Math.abs(center.screenX - (cuaFrame.x + cuaFrame.width / 2)) <= 2 && Math.abs(center.screenY - (cuaFrame.y + cuaFrame.height / 2)) <= 2,
+    'frame-relative 500/500 should resolve to the frame center, got ' + JSON.stringify(center));
+  const fullShot = await win.getScreenshot();
+  assert.ok(fullShot.attachmentId && fullShot.width > 0 && fullShot.screenshotId);
+  const capabilities = await cua.getCapabilities();
+  assert.deepEqual([capabilities.platform, capabilities.sessionLocked, capabilities.coordinateSpace], ['windows', false, 'screenshot-pixels']);
   const icons = await services.get('cuaAccess').applicationIcons();
   const png = Buffer.from(icons[target.app.executablePath].split(',')[1], 'base64');
   assert.equal(png.subarray(1, 4).toString(), 'PNG');
@@ -287,7 +298,7 @@ try {
   assert.equal(translated.systemPointerMoved, false);
   assert.deepEqual([translated.screenX, translated.screenY], [observed.clientBounds.x + 24, observed.clientBounds.y + 12]);
   await changeGeometry('large');
-  await assert.rejects(() => hover(500, 500), { code: 'WINDOW_CHANGED' });
+  await assert.rejects(() => hover(500, 500), { code: 'OBSERVATION_REQUIRED', legacyCode: 'WINDOW_CHANGED' });
   observed = await observe();
   assert.deepEqual([observed.clientBounds.width, observed.clientBounds.height], [1920, 1080]);
   for (const [unit, x, y] of [[0, 0, 0], [500, 960, 540], [999, 1918, 1079]]) {

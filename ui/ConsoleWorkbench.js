@@ -322,7 +322,7 @@ function createConsoleWorkbench(React, primitives, clsx, css, stylesheet, releas
     [items, search, writable]);
     const chosen = items.find(item => item.index === selected);
     const selector = view?.appId ? JSON.stringify(view.appId) : '(await cua.listApps())[0].id';
-    const script = code ?? "const app = await cua.getApp(" + selector + ");\nconst [window] = await app.getWindows();\nconst win = await app.getWindow(window.id);\nawait inspect((await win.getAccessibilityTree()).tree);";
+    const script = code ?? "const app = await cua.getApp(" + selector + ");\nconst [window] = await app.getWindows();\nconst win = await app.getWindow(window.windowId);\nawait inspect(await win.getAccessibilityTree());";
     const select = element => { setTab('tree'); onSelect(element); setEdit(null); };
     useEffect(() => { if (selected !== null) setTab('tree'); }, [selected]);
     return h('aside', { className: clsx(css.pane, css.inspector) },
