@@ -18,6 +18,7 @@
 - 新增配置 `blockSystemInput`（拒绝所有真实键鼠输入，只保留观测与 UIA 动作）、`agentPreset`（`ptc` 预设的 Agent 拿到原始 `cua`，其他 Agent 拿到 `cua_run_code`，与官方按 Agent 注册的规则一致）和 `maxAppMatches`。
 - `perform_secondary_action` 接受 `ExpandCollapse.Expand` 这类 Pattern.Action 名称和参数。输入途中窗口失去前台时停止发送并报 `focus_lost`，用户正在用鼠标时报 `input_busy`；输入前就被策略拒绝的请求不再清空观测。
 - 提供 `cuaAccess` 与 `cuaPrograms` 服务；DSH 0.2.3-alpha 的提示段退役、run_code 图片与 PTC 状态丢失通知按探测启用。宿主要求提高到 DSH `>=0.2.2-rc.5`。
+- 在 DSH `0.2.2-rc.5` 与 `0.2.3-alpha.4` 的真实 CLI 中验证：18 个工具与随包技能注册、每个 Agent 只注册一个 cua 工具（非 `ptc` 预设拿到 `cua_run_code`）、应用授权与动作审批、截图附件、原生输入、取消及回合清理。
 - Add `find_element`: search a window's whole accessibility tree by name, control type or AutomationId; matches get element indexes, and `timeout_ms` / `until: "disappear"` wait for UI to appear or go away. Truncated trees now say so.
 - Pixel clicks are judged by the control under the pointer, and Enter, Space and typed newlines by the focused control; OK / Yes in a classic dialog is also judged by the dialog's title and message.
 - `launch_app` starts windowed programs, app ids from `list_apps`, and http, https, mailto or ms-settings links only. Scripts, shortcuts, installers, console programs and script hosts are refused, and the approval prompt names the program that would run.
@@ -33,6 +34,7 @@
 - New settings: `blockSystemInput` refuses all real mouse and keyboard input and keeps observation and UI Automation actions; `agentPreset` gives Agents on the `ptc` preset the raw `cua` tool and other Agents `cua_run_code`, as the official provider does; `maxAppMatches` caps `findApps`.
 - `perform_secondary_action` accepts Pattern.Action names such as `ExpandCollapse.Expand` with an argument. Input stops with `focus_lost` when the window loses the foreground and fails with `input_busy` while the user is using the mouse; refusals raised before any input no longer discard observations.
 - Provide the `cuaAccess` and `cuaPrograms` services; prompt-section retirement, run_code images and the PTC state-lost notice of DSH 0.2.3-alpha are enabled when the host offers them. Requires DSH `>=0.2.2-rc.5`.
+- Verified in the real DSH `0.2.2-rc.5` and `0.2.3-alpha.4` CLI: the 18 tools and the bundled skill register, each Agent gets a single cua tool (`cua_run_code` off the `ptc` preset), app consent and action approval, screenshot attachments, native input, cancellation and turn cleanup.
 
 ## 0.3.4 (2026-11-28)
 

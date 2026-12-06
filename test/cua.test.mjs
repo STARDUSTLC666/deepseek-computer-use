@@ -407,7 +407,7 @@ const TAG = Symbol('dsh.scope');
  * the nearest dsh.scope tag and to the fiber they were made in, and ctx.inject
  * applies its callback while the named services exist.
  */
-function cordis({ alpha = false } = {}) {
+function cordis({ alpha = false, agentsLater = false } = {}) {
   const registrations = [];
   const listeners = new Map();
   const agents = new Map();
@@ -429,10 +429,11 @@ function cordis({ alpha = false } = {}) {
   const root = { fiberState: fiber() };
   Object.defineProperty(root, 'tools', { get() { return { register: definition => record(this, 'tool', definition) }; } });
   root.agents = { list: () => [...agents.values()], get: id => agents.get(id) };
+  // agentsLater: the agents service starts after the plugin, as on DSH.
+  if (!agentsLater) services.set('agents', root.agents);
   root.get = function (name) {
     if (name === 'systemPrompt') return { getSectionOrder: () => 3000, section: section => record(this, 'section', section) };
     if (name === 'tools') return alpha ? { include() {} } : {};
-    if (name === 'agents') return root.agents;
     return services.get(name);
   };
   root.plugin = function () {
@@ -454,7 +455,7 @@ function cordis({ alpha = false } = {}) {
   };
   const apply = request => {
     if (request.applied || request.holder.ctx.fiberState.disposed) return;
-    if (!request.keys.every(key => key === 'agents' || services.has(key))) return;
+    if (!request.keys.every(key => services.has(key))) return;
     request.applied = request.holder.ctx.plugin();
     request.callback(request.applied.ctx);
   };
@@ -530,6 +531,25 @@ test('Agents on the agentPreset preset get raw cua and every other Agent gets cu
   assert.deepEqual(host.active('late'), []);
   await host.unmount('ptcRuntime');
   assert.deepEqual(host.active('ptc'), [SECTION, 'tool:cua']);
+  assert.deepEqual(host.active('global'), []);
+  await dispose();
+  assert.deepEqual(host.registrations.filter(entry => entry.active), []);
+  assert.deepEqual(warnings, []);
+});
+
+test('an agents service that starts after the plugin still gets per-Agent registration', async () => {
+  const host = cordis({ agentsLater: true });
+  host.mount('ptcRuntime', { language: 'typescript' });
+  const { cua, preparePtc } = surface(host);
+  const warnings = [];
+  host.createAgent('ptc', 'ptc');
+  host.createAgent('plain', 'default');
+  const dispose = installCuaScopes(host.ctx, { config: resolveConfig({}), cua, preparePtc, warn: message => warnings.push(message), draining: () => false });
+  // Nothing is registered for every Agent while the service is missing.
+  assert.deepEqual(host.active('global'), []);
+  host.mount('agents', host.ctx.agents);
+  assert.deepEqual(host.active('ptc'), [SECTION, 'tool:cua']);
+  assert.deepEqual(host.active('plain'), [SECTION, 'tool:cua_run_code']);
   assert.deepEqual(host.active('global'), []);
   await dispose();
   assert.deepEqual(host.registrations.filter(entry => entry.active), []);

@@ -47,8 +47,11 @@ export function apply(ctx, config) {
 async function probe(ctx, config) {
   const require = createRequire(path.join(config.dshRoot, 'package.json'));
   const api = await importFile(require.resolve('@deepseek-ai/dsh-tools'));
-  const schemas = ctx.tools.schemas().filter(tool => config.names.includes(tool.name));
-  assert.equal(schemas.length, 17);
+  // 0.2.2 lists model-facing schemas; 0.2.3-alpha lists a scope's definitions with getAll.
+  const toolSchemas = scope => typeof ctx.tools.schemas === 'function' ? ctx.tools.schemas(scope)
+    : ctx.tools.getAll(scope).map(definition => api.projectToolSchema(definition, true));
+  const schemas = toolSchemas().filter(tool => config.names.includes(tool.name));
+  assert.equal(schemas.length, config.names.length, 'The host must register every plugin tool');
   for (const tool of schemas) api.assertObjectJsonSchema(tool.parameters);
   assert.ok((await ctx.skills.list()).some(skill => skill.name === 'computer-use-windows'));
   const handles = [];
@@ -85,6 +88,15 @@ async function probe(ctx, config) {
   };
   try {
     const a = await openAgent('a');
+    // The dsh-cua rule per Agent: raw cua on the ptc preset, cua_run_code otherwise, never both.
+    let cuaTools = [];
+    for (let i = 0; i < 50 && cuaTools.length === 0; i++) {
+      cuaTools = toolSchemas(a).map(tool => tool.name).filter(name => name === 'cua' || name === 'cua_run_code');
+      if (cuaTools.length === 0) await delay(40);
+    }
+    assert.equal(cuaTools.length, 1, 'One cua tool per Agent, got: ' + cuaTools.join(', '));
+    const globalCua = toolSchemas().map(tool => tool.name).filter(name => name === 'cua' || name === 'cua_run_code');
+    assert.deepEqual(globalCua, [], 'The cua tools must be registered per Agent, not globally');
     const health = (await success(a, 'computer_use_health')).value;
     assert.equal(health.platform, 'windows');
     const windows = (await success(a, 'list_windows')).value.windows;
@@ -210,7 +222,7 @@ async function probe(ctx, config) {
       assert.notEqual((await success(a, 'computer_use_health')).value.pid, pid);
     }
     a.session.append('turn/end', { turn: nativeCancellation.startsWith('SKIP') ? 0 : 1, reason: { kind: 'completed' } });
-    return { toolCount: schemas.length, skillRegistered: true, approvalAudit: true,
+    return { toolCount: schemas.length, agentCuaTool: cuaTools[0], skillRegistered: true, approvalAudit: true,
       screenshotStored: true, imageRendered: true, nativeSetValue: true, nativeClick: true,
       sessionIsolation: true, turnEndBlocked: true, proactiveTurnStop: true, failedInputRecovery: true,
       nativeCancellation, nativeHoldRelease, audio: 'SKIP: no recording performed' };
