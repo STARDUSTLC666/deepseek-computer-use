@@ -390,6 +390,12 @@ test('DSH_CU_AUDIO=1 enables audio config and lets start_audio_recording pass th
   }
 });
 
+test('the plugin descriptions name the DSH version that engines.dsh requires', async () => {
+  const read = file => readFile(new URL(file, import.meta.url), 'utf8').then(JSON.parse);
+  const [manifest, zh, en] = await Promise.all([read('../package.json'), read('../locale/zh.json'), read('../locale/en.json')]);
+  for (const locale of [zh, en]) assert.ok(locale.meta.description.includes(manifest.engines.dsh), locale.meta.description);
+});
+
 test('built lib/update-client.js registers sidebar.panellist with a dynamic locale label thunk matching locale/zh.json', async () => {
   const [bundle, zhLocale] = await Promise.all([
     readFile(new URL('../lib/update-client.js', import.meta.url), 'utf8'),
