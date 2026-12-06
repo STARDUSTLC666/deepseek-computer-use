@@ -15,6 +15,7 @@
 - 不兼容变更：程序里的 `window.getAccessibilityTree()` 现在直接返回控件树文本，不再返回带 `tree` / `elements` 的对象。
 - `cua` 的错误改用 DSH CUA 错误码（如 `STALE_SNAPSHOT`、`OBSERVATION_REQUIRED`、`WINDOW_OBSCURED`、`APP_ACCESS_DENIED`），插件原错误码保留在 `legacyCode`；平铺工具的错误码不变。
 - 应用授权问题改用官方问题 ID `cua-app-access`，选项为「本会话允许 / 拒绝 / 始终允许」；关闭询问返回 `approval_denied` 且不记录决定，子任务返回 `approval_unavailable`。显式移动真实指针改为每个会话只问一次（`cua-system-input`），参数改名 `useSystemInput`、配置改名 `requireSystemInputApproval`，旧名仍可用。
+- 修复 DSH `0.2.3-alpha` 上 `cua_run_code` 每次都报 `Cannot redefine property: inspect`：该版本的 PTC 运行时自带只读的 `inspect` 全局，插件改用 `Object.defineProperty` 覆盖它。
 - 新增配置 `blockSystemInput`（拒绝所有真实键鼠输入，只保留观测与 UIA 动作）、`agentPreset`（`ptc` 预设的 Agent 拿到原始 `cua`，其他 Agent 拿到 `cua_run_code`，与官方按 Agent 注册的规则一致）和 `maxAppMatches`。
 - `perform_secondary_action` 接受 `ExpandCollapse.Expand` 这类 Pattern.Action 名称和参数。输入途中窗口失去前台时停止发送并报 `focus_lost`，用户正在用鼠标时报 `input_busy`；输入前就被策略拒绝的请求不再清空观测。
 - 提供 `cuaAccess` 与 `cuaPrograms` 服务；DSH 0.2.3-alpha 的提示段退役、run_code 图片与 PTC 状态丢失通知按探测启用。宿主要求提高到 DSH `>=0.2.2-rc.5`。
@@ -31,6 +32,7 @@
 - Breaking: `window.getAccessibilityTree()` in a program now returns the tree text instead of an object with `tree` / `elements`.
 - `cua` errors carry DSH CUA codes (`STALE_SNAPSHOT`, `OBSERVATION_REQUIRED`, `WINDOW_OBSCURED`, `APP_ACCESS_DENIED` …) with the plugin code in `legacyCode`; flat-tool codes are unchanged.
 - The application access question uses the official id `cua-app-access` with "Allow for this session / Deny / Always allow"; a dismissed question returns `approval_denied` without recording a decision, and a subagent gets `approval_unavailable`. An explicit real-pointer move asks once per session (`cua-system-input`); the parameter is now `useSystemInput` and the setting `requireSystemInputApproval`, and the old names still work.
+- Fix `cua_run_code` failing on every call on DSH `0.2.3-alpha` with `Cannot redefine property: inspect`: that PTC runtime defines a read-only `inspect` global, which the plugin now replaces with `Object.defineProperty`.
 - New settings: `blockSystemInput` refuses all real mouse and keyboard input and keeps observation and UI Automation actions; `agentPreset` gives Agents on the `ptc` preset the raw `cua` tool and other Agents `cua_run_code`, as the official provider does; `maxAppMatches` caps `findApps`.
 - `perform_secondary_action` accepts Pattern.Action names such as `ExpandCollapse.Expand` with an argument. Input stops with `focus_lost` when the window loses the foreground and fails with `input_busy` while the user is using the mouse; refusals raised before any input no longer discard observations.
 - Provide the `cuaAccess` and `cuaPrograms` services; prompt-section retirement, run_code images and the PTC state-lost notice of DSH 0.2.3-alpha are enabled when the host offers them. Requires DSH `>=0.2.2-rc.5`.

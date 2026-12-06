@@ -5,6 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import vm from 'node:vm';
 import { resolveConfig } from '../lib/config.js';
 import { connectCua, installCua } from '../lib/api.js';
 import { installCuaScopes, scopedToAgent } from '../lib/cua-scopes.js';
@@ -379,6 +380,27 @@ test('cua_run_code tells the model once that its environment was reset', async (
   assert.match((await cua.program.execute({ code: '1' }, {})).notice, /environment was reset since the previous program/);
   assert.equal((await cua.program.execute({ code: '1' }, {})).notice, undefined);
   await assert.rejects(cua.program.execute({}, {}), { code: 'invalid_arguments' });
+});
+
+test('the cua_run_code prelude replaces the read-only inspect of a DSH 0.2.3-alpha runtime', async () => {
+  let program;
+  const runtime = {
+    language: 'typescript', retainsState: true, programFormat: 'scoped-repl', resolve: spec => spec,
+    async run(spec) { program = spec.program; return { value: null, logs: [] }; },
+    release: async () => {},
+  };
+  const { cua } = host({ ptcRuntime: runtime });
+  await cua.program.execute({ code: 'USER_CODE' }, {});
+  const prelude = program.slice(0, program.indexOf('USER_CODE')).split('\n').filter(line => line && !line.includes('import('));
+  // Its scoped REPL runs strict programs over a contextified sandbox whose inspect is read-only but configurable.
+  const seen = [];
+  const sandbox = Object.create(null);
+  const context = vm.createContext(sandbox);
+  Object.defineProperty(sandbox, 'inspect', { configurable: true, enumerable: true, value: () => assert.fail('the runtime inspect must be replaced') });
+  // Array.from copies the context's array into this realm for the strict comparison.
+  sandbox.cuOutput = { inspect: values => { seen.push(Array.from(values)); return null; } };
+  new vm.Script('"use strict";\n' + prelude.join('\n') + "\ninspect('shown', 1);").runInContext(context);
+  assert.deepEqual(seen, [['shown', 1]]);
 });
 
 test('guidance follows the runtime, the program format and the input policy', () => {
