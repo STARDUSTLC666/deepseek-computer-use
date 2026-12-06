@@ -222,6 +222,16 @@ test('flat-tool failures carry the DSH CUA code and keep the plugin code', async
   assert.deepEqual([stale.code, stale.legacyCode, toOfficialError(stale).code], ['STALE_SNAPSHOT', 'stale_element', 'STALE_SNAPSHOT']);
 });
 
+test('the helper refusing an address-bar commit reaches cua callers as hard_denied', async () => {
+  const refused = () => Object.assign(new PolicyError('hard_denied', 'Pressing Return was refused: this address bar (File Explorer or an'
+    + ' Open/Save dialog) runs what it commits as a command, so it may only commit an absolute path to an existing local folder'), { gate: 'Hard Deny' });
+  const { raw } = host({ fail: { press_key: refused, type_text: refused, click: refused } });
+  const target = await selected(raw);
+  await assert.rejects(raw('pressKey', { ...target, key: 'Return' }), { code: 'hard_denied', message: /address bar/ });
+  await assert.rejects(raw('typeText', { ...target, text: 'cmd /c exit\n' }), { code: 'hard_denied' });
+  await assert.rejects(raw('click', { ...target, x: 1, y: 1 }), error => error.code === 'hard_denied' && error.legacyCode === undefined);
+});
+
 test('screenshot returns Image fields and renders the metadata and one image block', async () => {
   const { cua, raw } = host();
   const target = await selected(raw);

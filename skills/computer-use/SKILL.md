@@ -121,6 +121,15 @@ These are hard denials. User approval cannot override them.
   UAC and authentication prompts.
 - The agent's own host app (and other assistant apps).
 - The Windows / Meta / Super key family, alone or in any chord.
+- Commands typed into the address bar of File Explorer or an Open / Save
+  dialog. That bar runs what it commits (`cmd /c ...` starts a shell), so it
+  commits only an absolute path to an existing local folder, such as
+  `C:\Users\me\Documents` or `%USERPROFILE%`. Return, a line break in
+  `type_text`, the go button and picks from its suggestion or history list are
+  refused for anything else: commands, `shell:` and `file:` locations, network
+  paths and `..`. A line break in `type_text` is always refused there: type the
+  path, then press Return with `press_key`. To start a program, use
+  `launch_app`.
 
 An app's own dialogs (Save As, Open, a confirmation box) are reachable like the
 app itself.
@@ -170,4 +179,5 @@ for example `STALE_SNAPSHOT` / `stale_snapshot`, `OBSERVATION_REQUIRED` /
 | `SYSTEM_INPUT_UNAVAILABLE` | a subagent cannot request system input | use element actions, or leave the step to the main task |
 | `screen_locked` | the desktop is locked (LockApp) | stop and ask the user to unlock |
 | `hard_denied` | the surface is never automatable | tell the user, do not route around it |
+| `hard_denied` naming an address bar | the address bar holds something other than an existing folder | type an absolute folder path and press Return; start programs with `launch_app` |
 | empty tree | Electron/Canvas surface | observe with the screenshot and act by coordinates |

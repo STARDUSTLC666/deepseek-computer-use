@@ -70,7 +70,7 @@ npm run test:harness -- --dsh-root /path/to/node_modules/@deepseek-ai/dsh
 # npm run test:all 另含真实系统音频录制测试，按需运行
 ```
 
-WinForms 固定装置（`test/bin/dsh-cu-fixture.exe`，含文本框与名为 `"Delete all"` 的危险按钮，独立于被硬拒绝的 shell 进程）用于验证 18 个平铺工具、`cua` 对象（含窗口框千分比坐标）、截图数组与 `origin`/`zIndex`、`accessibility: null` 语义、`set_value`、`type_text`、危险按钮审批、`dryRun`、`denyApps`、Win 键硬拒绝与 `scroll` 契约。
+WinForms 固定装置（`test/bin/dsh-cu-fixture.exe`，含文本框与名为 `"Delete all"` 的危险按钮，独立于被硬拒绝的 shell 进程）用于验证 18 个平铺工具、`cua` 对象（含窗口框千分比坐标）、截图数组与 `origin`/`zIndex`、`accessibility: null` 语义、`set_value`、`type_text`、危险按钮审批、`dryRun`、`denyApps`、Win 键硬拒绝、地址栏提交规则（固定装置内的 `Address Band Root` 替身）与 `scroll` 契约。
 
 ## DeepSeek Harness 接入与原生工作台
 
@@ -175,7 +175,7 @@ DSH 宿主
 
 每次受控动作按固定顺序依次通过以下 **7 道闸门**（与工作台顶部安全闸门条顺序一致）：
 
-1. **Hard Deny（硬拒绝）**：不可被任何用户审批覆盖。包括终端与 Shell（Windows Terminal、cmd、PowerShell、pwsh、WSL、mintty、PuTTY 等终端程序与 ConsoleWindowClass）、启动面（资源管理器「运行」对话框、开始菜单、Windows 搜索、任务管理器、注册表编辑器、MMC 控制台、rundll32 窗口）、密码管理器（1Password/KeePass/Bitwarden 等）、安全软件/Windows 安全中心、UAC/凭据弹窗、DSH 宿主自身与其他 AI 助手窗口，以及 Windows / Meta / Super 键族（单键或任意组合键）。按程序名和整词匹配，“reset.txt”“运行报告.docx”这类标题不会误拦；应用自己的对话框（另存为、打开、确认框）与应用本身一样可以操作。
+1. **Hard Deny（硬拒绝）**：不可被任何用户审批覆盖。包括终端与 Shell（Windows Terminal、cmd、PowerShell、pwsh、WSL、mintty、PuTTY 等终端程序与 ConsoleWindowClass）、启动面（资源管理器「运行」对话框、开始菜单、Windows 搜索、任务管理器、注册表编辑器、MMC 控制台、rundll32 窗口）、密码管理器（1Password/KeePass/Bitwarden 等）、安全软件/Windows 安全中心、UAC/凭据弹窗、DSH 宿主自身与其他 AI 助手窗口，以及 Windows / Meta / Super 键族（单键或任意组合键）。按程序名和整词匹配，“reset.txt”“运行报告.docx”这类标题不会误拦；应用自己的对话框（另存为、打开、确认框）与应用本身一样可以操作。资源管理器与打开/保存对话框的地址栏会把提交的内容当命令执行（输入 `cmd /c ...` 即启动 Shell），因此 helper 只允许它提交一个已存在的本地文件夹绝对路径（可含 `%USERPROFILE%` 这类环境变量）：回车（含 `KP_Enter`、带回车的组合键）、`type_text` 里的换行、地址栏的「转到」按钮（Win32 地址栏编辑时的刷新/转到按钮，Windows 11 XAML 地址栏旁的刷新按钮与查询按钮），以及从建议列表或历史下拉中选中条目（点击、拖放松开、`perform_secondary_action` / `perform_action` / `invoke_element`），只要将提交的不是已存在文件夹就返回 `hard_denied`；命令、`shell:` 与 `file:` 位置、UNC/网络路径、`..` 和无法读取的内容一律拒绝。焦点在地址栏时 `type_text` 的换行一律拒绝，在发送任何按键之前就返回；应先输入路径，再用 `press_key` 回车。这条规则在原生 helper 里执行，不受 `approval` 设置影响，`cua` 调用同样生效；它不限制在地址栏里输入和编辑文字，也不限制资源管理器搜索框。资源管理器文件列表里打开文件（例如双击 `.bat`）不在这条规则范围内。
 2. **Reachability（可达性）**：按 `denyApps`（命中即拒）与 `allowApps`（非空时仅放行白名单）过滤 exe 路径、进程名与窗口标题；以管理员身份运行的窗口拒绝输入（`target_elevated`），因为 Windows 会拦截插件发给它的输入。
 3. **App Consent（应用授权）**：默认 `appConsent: "session"`，通过宿主 User Questions 对每个应用询问一次（问题 ID 与官方 CUA 相同，为 `cua-app-access`）：本会话允许 / 拒绝 / 始终允许。拒绝会被记录，之后同一应用直接报 `approval_denied`（`cua` 为 `APP_ACCESS_DENIED`），可在工作台允许再次询问；关闭询问不记录任何决定，子任务无法发起询问。批准后向 helper 下发 `approve_app` 并在原生层二次强制校验；撤销应用立即递增代次，使所有旧句柄报 `APP_ACCESS_REVOKED`。
 4. **Action Approval（敏感动作审批）**：`approval` 支持 `never` / `sensitive`（默认）/ `always`。`sensitive` 下命中 `riskyPattern`（delete/uninstall/pay/submit/删除/卸载/支付/提交等）或调用 `launch_app` 会经宿主审批服务确认；元素点击按该元素判断，坐标点击按指针下的控件判断，回车、空格和带换行的输入按焦点控件判断，经典对话框里的「确定」「是」还结合对话框标题与提示文字。`requireSystemInputApproval: true`（默认）时，`mouse_move` / `drag` 显式申请 `useSystemInput: true` 会先问用户一次（问题 ID `cua-system-input`），允许或拒绝在本会话内一直有效；`blockSystemInput: true` 时拒绝所有真实键鼠输入（`system_input_blocked`），只保留观测与 UIA 动作。**缺少审批服务或宿主策略为 `never` 时直接拒绝，绝不静默降级。**
@@ -190,6 +190,7 @@ DSH 宿主
 | 错误码 | 含义 | 处置责任 | 建议动作 |
 |---|---|---|---|
 | `hard_denied` | 命中终端、密码库、UAC、宿主或 Win 键硬拒绝名单 | 助手告知用户 | 不可绕过或审批覆盖，直接向用户说明限制 |
+| `hard_denied`（消息提到 address bar） | 资源管理器或打开/保存对话框的地址栏将提交的不是已存在的本地文件夹 | 助手改用正确方式 | 输入文件夹绝对路径后再回车；启动程序改用 `launch_app` |
 | `app_denied` / `app_not_allowed` | 目标应用在 `denyApps` 中或不在 `allowApps` 白名单 | 用户调整配置 | 若确需操作，在插件配置更新白/黑名单 |
 | `app_not_approved` / `APP_ACCESS_REQUIRED` | 应用尚未完成授权或 CUA 未先 `getApp` | 助手重新申请 / 用户授权 | 经正常授权流程获取本会话或持久许可 |
 | `APP_ACCESS_REVOKED` | 应用授权已被撤销或环境已释放，旧句柄失效 | 助手重新选择 | 放弃旧句柄，按需重新 `getApp` 并请用户授权 |

@@ -6,6 +6,7 @@
 - 坐标点击现在按指针下的控件判断是否需要审批；回车、空格和带换行的输入按焦点控件判断。经典对话框里的「确定」「是」还会结合对话框标题和提示文字判断，例如“确定删除？”会先审批。
 - `launch_app` 只启动窗口程序（完整路径或 `notepad` 这类程序名）、`list_apps` 的应用 ID，以及 http / https / mailto / ms-settings 链接；脚本、快捷方式、安装包、控制台程序和 mshta、wscript、rundll32 等宿主程序一律拒绝。审批前先由 helper 解析目标，审批提示写明实际要运行的程序。
 - 硬拒绝改为按程序名和整词匹配，“reset.txt”“运行报告.docx”“Bookkeeper.xlsx”这类标题不再被误拦。应用自己的对话框（另存为、确认框）可以操作；资源管理器的「运行」对话框、凭据提示和 UAC 仍然拒绝，并新增开始菜单、Windows 搜索、任务管理器、注册表编辑器等启动面。
+- 资源管理器和打开/保存对话框的地址栏只能提交已存在的本地文件夹绝对路径：在地址栏里回车、`type_text` 带换行、点「转到」按钮或选中建议/历史条目时，只要内容不是已存在的文件夹（例如 `cmd /c ...`、`shell:` 位置、网络路径）就返回 `hard_denied`。规则在 helper 里执行，`approval: never` 和 `cua` 调用同样生效；在文件列表里打开文件不在此列。
 - 修复 PrintWindow 截图相对窗口偏移约 7px、DPI 虚拟化窗口按错误比例裁切、深色窗口被当成黑边裁掉；水平滚轮方向修正；`press_key` 的 `question`、`plus` 等符号键按目标窗口的键盘布局补上 Shift。
 - UWP 应用按 AUMID 识别，不再统一显示为 ApplicationFrameHost；隐藏（cloaked）窗口不再列出，操作时返回 `window_cloaked`；以管理员身份运行的窗口拒绝输入并返回 `target_elevated`；被模态对话框禁用的窗口会指出挡住它的对话框；锁屏界面在前台时按锁定处理。
 - 性能：进程信息改用轻量查询，`list_windows` 在测试机上从 33–50ms 降到 1–4ms；UIA 控件树通过 CacheRequest 批量读取。
@@ -21,6 +22,7 @@
 - Pixel clicks are judged by the control under the pointer, and Enter, Space and typed newlines by the focused control; OK / Yes in a classic dialog is also judged by the dialog's title and message.
 - `launch_app` starts windowed programs, app ids from `list_apps`, and http, https, mailto or ms-settings links only. Scripts, shortcuts, installers, console programs and script hosts are refused, and the approval prompt names the program that would run.
 - Hard deny matches program names and whole words, so titles such as "reset.txt" no longer trip it. App dialogs are reachable; the Explorer Run dialog, credential prompts and UAC stay denied, and the Start menu, Windows Search, Task Manager and Registry Editor are added.
+- The address bar of File Explorer and of Open/Save dialogs commits only an absolute path to an existing local folder. Return, a line break in `type_text`, the go button and suggestion or history picks are refused with `hard_denied` for anything else, such as `cmd /c ...`, `shell:` locations or network paths. The helper enforces this in every approval mode and for `cua` calls; opening files from the file list is not covered.
 - Fix PrintWindow captures that were about 7px off the window, DPI-virtualized crops, dark windows cropped as black borders, the reversed horizontal wheel, and punctuation keys that lost Shift.
 - Identify packaged apps by AUMID, skip cloaked windows (`window_cloaked`), refuse input to elevated windows (`target_elevated`), name the dialog that blocks a disabled window, and treat the lock screen curtain as locked.
 - `list_windows` went from 33-50 ms to 1-4 ms on the test machine; the UI Automation walk reads through a CacheRequest. Helper protocol v4.

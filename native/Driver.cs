@@ -2480,6 +2480,8 @@ public class WindowsDriver : IPlatformDriver
             throw new ToolError("bad_request", "click count or hold duration is outside the allowed range");
         List<ushort> modifiers = Modifiers(p);
         AutomationElement element = index >= 0 ? ElementAt(h, index) : null;
+        bool location = HasLocationField(h);
+        if (element != null && location) AssertLocationTarget(h, element, IntPtr.Zero, "This click");
         object invoke;
         if (element != null && count == 1 && button == "l" && hold == 0 && modifiers.Count == 0
             && element.TryGetCurrentPattern(InvokePattern.Pattern, out invoke))
@@ -2496,6 +2498,7 @@ public class WindowsDriver : IPlatformDriver
         bool changed = Activate(h);
         ResolveWindow(p);
         PointerTarget target = element == null ? ResolvePoint(h, p, "x", "y") : ResolveElementPoint(h, element);
+        if (location) AssertLocationClick(h, target.Point, "This click");
         EnsureOverlay(Math.Max(8000, hold * count + 1000));
         CheckCancel(p);
         MovePointer(target.Surface, target.Point, "pointer_intercepted_by_foreign_window");
@@ -2597,6 +2600,7 @@ public class WindowsDriver : IPlatformDriver
         AssertInputTarget(h);
         bool changed = Activate(h);
         ResolveWindow(p);
+        if (HasLocationField(h) && IsCommitChord(h, key)) AssertLocationCommit(h, "Pressing " + key);
         EnsureOverlay(8000);
         Chord(h, key, p);
         Dictionary<string, object> r = new Dictionary<string, object>();
@@ -2762,6 +2766,504 @@ public class WindowsDriver : IPlatformDriver
             throw new ToolError("focus_lost", "the selected window lost the foreground while the input was being sent, so the rest was not sent. " + DescribeForeground());
     }
 
+    // ---- File Explorer location fields ----
+    // The address bar of File Explorer and of the Open/Save dialogs runs what it commits:
+    // "cmd /c ..." there starts a shell, which would get around the hard deny on the Run
+    // dialog and on terminals. The helper lets such a field commit only an absolute path to
+    // an existing local folder, in every approval mode. Typing and editing stay free; the
+    // commit points are guarded: Return (and a line break in type_text), the go button of the
+    // Win32 address band, the query and refresh buttons of the XAML one, and picks from the
+    // suggestion and history lists. Opening a file from the file list is not covered here.
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")]
+    static extern IntPtr SendMessageTimeoutText(IntPtr hwnd, uint msg, IntPtr wParam, StringBuilder lParam, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll")] static extern bool GetComboBoxInfo(IntPtr combo, ref COMBOBOXINFO info);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct COMBOBOXINFO
+    {
+        public int cbSize; public RECT rcItem, rcButton; public int stateButton;
+        public IntPtr hwndCombo, hwndItem, hwndList;
+    }
+
+    const string AddressBandClass = "Address Band Root";
+
+    /// What keys sent to a window reach. All members empty: the XAML focus could not be
+    /// read, which is treated as the address box.
+    sealed class LocationField
+    {
+        public IntPtr Edit;            // the edit of a Win32 address band
+        public AutomationElement Box;  // the XAML address box of Windows 11 File Explorer
+        public AutomationElement Item; // a suggestion of that box that holds the focus
+    }
+
+    static List<IntPtr> DescendantsOfClass(IntPtr parent, string cls, int max)
+    {
+        List<IntPtr> found = new List<IntPtr>();
+        EnumChildWindows(parent, delegate(IntPtr child, IntPtr lp)
+        {
+            if (ClassOf(child) == cls) found.Add(child);
+            return found.Count < max;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    static IntPtr DescendantOfClass(IntPtr parent, string cls)
+    {
+        List<IntPtr> found = DescendantsOfClass(parent, cls, 1);
+        return found.Count > 0 ? found[0] : IntPtr.Zero;
+    }
+    /// File Explorer windows and the common Open/Save dialogs.
+    static bool IsShellBrowser(IntPtr h)
+    {
+        string cls = ClassOf(h);
+        if (cls == "CabinetWClass" || cls == "ExploreWClass") return true;
+        return cls == "#32770" && DescendantOfClass(h, "DUIViewWndClassName") != IntPtr.Zero;
+    }
+
+    /// Windows that can hold an address bar; every other window skips these checks.
+    static bool HasLocationField(IntPtr h)
+    {
+        return IsShellBrowser(h) || DescendantOfClass(h, AddressBandClass) != IntPtr.Zero;
+    }
+
+    /// The Win32 address band that holds hwnd, or zero.
+    static IntPtr AddressBandOf(IntPtr hwnd)
+    {
+        for (int depth = 0; depth < 32 && hwnd != IntPtr.Zero; depth++)
+        {
+            string cls = ClassOf(hwnd);
+            if (cls == AddressBandClass) return hwnd;
+            if (cls == "#32769") break; // the desktop window
+            hwnd = GetAncestor(hwnd, 1); // GA_PARENT
+        }
+        return IntPtr.Zero;
+    }
+
+    /// The breadcrumb half of the band: its buttons go to folders and never run text.
+    static bool InBreadcrumb(IntPtr hwnd, IntPtr band)
+    {
+        for (int depth = 0; depth < 32 && hwnd != IntPtr.Zero && hwnd != band; depth++)
+        {
+            if (ClassOf(hwnd) == "Breadcrumb Parent") return true;
+            hwnd = GetAncestor(hwnd, 1); // GA_PARENT
+        }
+        return false;
+    }
+
+    /// The band's edit while the address is being edited (it is hidden otherwise), or zero.
+    static IntPtr EditingBandEdit(IntPtr band)
+    {
+        IntPtr edit = DescendantOfClass(band, "Edit");
+        return edit != IntPtr.Zero && IsWindowVisible(edit) ? edit : IntPtr.Zero;
+    }
+
+    static bool IsXamlHost(IntPtr hwnd)
+    {
+        string cls = ClassOf(hwnd);
+        return cls == "InputSiteWindowClass" || cls.StartsWith("Microsoft.UI.Content.", StringComparison.Ordinal);
+    }
+    /// The TextBox of the XAML AutoSuggestBox that holds element (the TextBox, its inner text
+    /// element or one of its buttons), that box's AutomationId, and the button on the way.
+    static AutomationElement SuggestBoxTextOf(AutomationElement element, out string boxId, out AutomationElement button)
+    {
+        boxId = null;
+        button = null;
+        TreeWalker walker = TreeWalker.RawViewWalker;
+        AutomationElement node = element;
+        for (int depth = 0; depth < 4 && node != null; depth++)
+        {
+            if (node.Current.AutomationId == "TextBox")
+            {
+                AutomationElement parent = walker.GetParent(node);
+                boxId = parent == null ? null : parent.Current.AutomationId;
+                return node;
+            }
+            if (button == null && node.Current.ControlType == ControlType.Button) button = node;
+            node = walker.GetParent(node);
+        }
+        button = null;
+        return null;
+    }
+
+    /// The item of a XAML suggestion list that holds element, or null.
+    static AutomationElement XamlSuggestionItem(AutomationElement element)
+    {
+        TreeWalker walker = TreeWalker.RawViewWalker;
+        AutomationElement node = element;
+        for (int depth = 0; depth < 4 && node != null; depth++)
+        {
+            AutomationElement parent = walker.GetParent(node);
+            if (parent != null && parent.Current.AutomationId == "SuggestionsList") return node;
+            node = parent;
+        }
+        return null;
+    }
+
+    /// The UI Automation focus when it is in the window's process (throws when unreadable).
+    static AutomationElement FocusedElementOf(IntPtr h)
+    {
+        AutomationElement focused = AutomationElement.FocusedElement;
+        object pid = focused == null ? null : focused.GetCurrentPropertyValue(AutomationElement.ProcessIdProperty);
+        return pid is int && ProcessIdsOf(h).Contains((int)pid) ? focused : null;
+    }
+    /// Whether a suggestion item belongs to the search box, whose suggestions run no command.
+    /// An item that cannot be placed counts as the address box's.
+    static bool IsSearchSuggestion(IntPtr h, AutomationElement item)
+    {
+        TreeWalker walker = TreeWalker.RawViewWalker;
+        AutomationElement node = walker.GetParent(item);
+        for (int depth = 0; depth < 8 && node != null; depth++)
+        {
+            string id = node.Current.AutomationId;
+            if (id == "PART_AutoSuggestBox") return false;
+            if (id == "FileExplorerSearchBox") return true;
+            node = walker.GetParent(node);
+        }
+        // A windowed popup is a root of its own: the focused box owns the open suggestions.
+        AutomationElement focused;
+        try { focused = FocusedElementOf(h); }
+        catch (Exception) { return false; }
+        string box;
+        AutomationElement button;
+        return focused != null && SuggestBoxTextOf(focused, out box, out button) != null && box == "FileExplorerSearchBox";
+    }
+
+    /// The XAML address box of a File Explorer window, or null.
+    static AutomationElement XamlAddressBoxOf(IntPtr h)
+    {
+        Condition suggestBox = new PropertyCondition(AutomationElement.AutomationIdProperty, "PART_AutoSuggestBox");
+        Condition textBox = new PropertyCondition(AutomationElement.AutomationIdProperty, "TextBox");
+        foreach (IntPtr bridge in DescendantsOfClass(h, "Microsoft.UI.Content.DesktopChildSiteBridge", 8))
+        {
+            AutomationElement box = AutomationElement.FromHandle(bridge).FindFirst(TreeScope.Descendants, suggestBox);
+            AutomationElement text = box == null ? null : box.FindFirst(TreeScope.Children, textBox);
+            if (text != null) return text;
+        }
+        return null;
+    }
+
+    /// The suggestion chosen in the open list of the address box: Return submits it.
+    static AutomationElement ChosenXamlSuggestion(AutomationElement box)
+    {
+        AutomationElement suggestBox = TreeWalker.RawViewWalker.GetParent(box);
+        AutomationElement list = suggestBox == null ? null : suggestBox.FindFirst(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.AutomationIdProperty, "SuggestionsList"));
+        object pattern;
+        if (list == null || list.Current.IsOffscreen || !list.TryGetCurrentPattern(SelectionPattern.Pattern, out pattern)) return null;
+        AutomationElement[] chosen = ((SelectionPattern)pattern).Current.GetSelection();
+        return chosen.Length > 0 ? chosen[0] : null;
+    }
+    static IntPtr FocusWindowOf(IntPtr h)
+    {
+        GUITHREADINFO info = new GUITHREADINFO();
+        info.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+        return GetGUIThreadInfo(GetWindowThreadProcessId(h, IntPtr.Zero), ref info) ? info.hwndFocus : IntPtr.Zero;
+    }
+
+    /// The address field, or address suggestion, that keys sent to window h reach; null for anything else.
+    static LocationField FocusedLocationField(IntPtr h)
+    {
+        IntPtr focus = FocusWindowOf(h);
+        if (focus == IntPtr.Zero) return null;
+        IntPtr band = AddressBandOf(focus);
+        if (band != IntPtr.Zero)
+        {
+            IntPtr edit = InBreadcrumb(focus, band) ? IntPtr.Zero : EditingBandEdit(band);
+            return edit == IntPtr.Zero ? null : new LocationField { Edit = edit };
+        }
+        // Windows 11 File Explorer: the XAML island of the header holds the Win32 focus.
+        if (ClassOf(focus) != "InputSiteWindowClass" || !IsShellBrowser(h)) return null;
+        try
+        {
+            AutomationElement focused = FocusedElementOf(h);
+            if (focused == null) return new LocationField(); // the island has the focus but UI Automation disagrees
+            string box;
+            AutomationElement button;
+            AutomationElement text = SuggestBoxTextOf(focused, out box, out button);
+            if (text != null) return box == "PART_AutoSuggestBox" ? new LocationField { Box = text } : null;
+            AutomationElement item = XamlSuggestionItem(focused);
+            return item != null && !IsSearchSuggestion(h, item) ? new LocationField { Item = item } : null;
+        }
+        catch (Exception) { return new LocationField(); } // unreadable: treated as the address box
+    }
+
+    static string FieldKey(LocationField field)
+    {
+        if (field == null) return "none";
+        if (field.Edit != IntPtr.Zero) return "edit " + field.Edit.ToInt64();
+        AutomationElement element = field.Box ?? field.Item;
+        if (element == null) return "unknown";
+        try { return (field.Box != null ? "box " : "item ") + string.Join(".", Array.ConvertAll(element.GetRuntimeId(), part => part.ToString())); }
+        catch (Exception) { return "unknown"; }
+    }
+    /// The focused field once two reads 80 ms apart agree, so that keys still queued for the
+    /// window (a Tab, a dialog mnemonic) are accounted for. Focus that keeps moving is unknown.
+    static LocationField SettledLocationField(IntPtr h)
+    {
+        string key = FieldKey(FocusedLocationField(h));
+        for (int i = 0; i < 10; i++)
+        {
+            Budget.Check();
+            System.Threading.Thread.Sleep(80);
+            LocationField next = FocusedLocationField(h);
+            string nextKey = FieldKey(next);
+            if (nextKey == key) return next;
+            key = nextKey;
+        }
+        return new LocationField();
+    }
+
+    /// The text in an address field, or null when it cannot be read.
+    static string LocationText(LocationField field)
+    {
+        if (field.Box != null)
+        {
+            try
+            {
+                object pattern;
+                if (!field.Box.TryGetCurrentPattern(ValuePattern.Pattern, out pattern)) return null;
+                return ((ValuePattern)pattern).Current.Value ?? "";
+            }
+            catch (Exception) { return null; }
+        }
+        IntPtr length, copied;
+        if (SendMessageTimeoutW(field.Edit, 0x000E, IntPtr.Zero, IntPtr.Zero, 0x0002, 300, out length) == IntPtr.Zero) return null; // WM_GETTEXTLENGTH, SMTO_ABORTIFHUNG
+        if (length.ToInt64() < 0 || length.ToInt64() > 4096) return null; // no folder path is this long
+        StringBuilder text = new StringBuilder((int)length.ToInt64() + 2);
+        if (SendMessageTimeoutText(field.Edit, 0x000D, new IntPtr(text.Capacity), text, 0x0002, 300, out copied) == IntPtr.Zero) return null; // WM_GETTEXT
+        return text.ToString();
+    }
+
+    /// The field's text once two reads 80 ms apart agree, so that characters still queued for
+    /// the field are counted; null when it cannot be read or keeps changing.
+    static string SettledLocationText(LocationField field)
+    {
+        string last = LocationText(field);
+        for (int i = 0; i < 10 && last != null; i++)
+        {
+            Budget.Check();
+            System.Threading.Thread.Sleep(80);
+            string next = LocationText(field);
+            if (next == last) return next;
+            last = next;
+        }
+        return null;
+    }
+    /// The only text an address bar may commit: an absolute path to an existing local folder.
+    /// Environment variables are expanded. Network paths, shell: and file: locations, relative
+    /// paths, streams and path parts that Windows would trim (such as "..") are refused.
+    static bool IsFolderLocation(string text)
+    {
+        if (text == null) return false;
+        string trimmed = text.Trim(' ');
+        if (trimmed.Length == 0 || trimmed.Length > 1024) return false;
+        foreach (char c in trimmed)
+            if (char.IsControl(c) || "\"<>|*?".IndexOf(c) >= 0) return false;
+        string path;
+        try { path = Environment.ExpandEnvironmentVariables(trimmed); }
+        catch (Exception) { return false; }
+        if (path.IndexOf('%') >= 0 || !IsAbsoluteLocal(path) || path.IndexOf(':', 2) >= 0) return false;
+        foreach (string part in path.Substring(3).Split('\\', '/'))
+            if (part.Length > 0 && part != "." && (part.EndsWith(".") || part.EndsWith(" "))) return false;
+        try { return Directory.Exists(path); }
+        catch (Exception) { return false; }
+    }
+
+    static ToolError LocationDenied(string what, string text)
+    {
+        string commits = text == null ? "what it would commit could not be read"
+            : "it would commit \"" + Trim(text.Replace('\r', ' ').Replace('\n', ' '), 120) + "\"";
+        return new ToolError("hard_denied", what + " was refused: this address bar (File Explorer or an Open/Save dialog) runs what it commits as a command,"
+            + " so it may only commit an absolute path to an existing local folder, and " + commits
+            + ". Type a folder path such as C:\\Users and press Return, or start programs with launch_app.");
+    }
+
+    static ToolError TypedBreakDenied(int typed)
+    {
+        return new ToolError("hard_denied", "type_text was refused at a line break: the focus is in an address bar (File Explorer or an Open/Save dialog),"
+            + " which runs what it commits as a command. " + (typed == 0 ? "Nothing was typed. "
+                : "The " + typed + " characters before the line break were typed; the line break and the rest were not. ")
+            + "Type the folder path without a line break, then press Return with press_key; the address bar commits only an absolute path to an existing local folder.");
+    }
+
+    static void AssertFolderItem(AutomationElement item, string what)
+    {
+        string text = item.Current.Name;
+        if (!IsFolderLocation(text)) throw LocationDenied(what, string.IsNullOrEmpty(text) ? null : text);
+    }
+    /// The text of a field about to be committed must be empty or a folder, and so must the
+    /// suggestion chosen in its open list.
+    static void AssertFolderField(LocationField field, string what)
+    {
+        string text = SettledLocationText(field);
+        if (text == null) throw LocationDenied(what, null);
+        if (text.Trim(' ').Length > 0 && !IsFolderLocation(text)) throw LocationDenied(what, text);
+        if (field.Box == null) return;
+        AutomationElement chosen;
+        try { chosen = ChosenXamlSuggestion(field.Box); }
+        catch (ElementNotAvailableException) { chosen = null; } // the list closed meanwhile
+        if (chosen != null) AssertFolderItem(chosen, what);
+    }
+
+    /// Before a key that commits: the focused address field, or suggestion, must hold a folder.
+    static void AssertLocationCommit(IntPtr h, string what)
+    {
+        try
+        {
+            LocationField field = SettledLocationField(h);
+            if (field == null) return;
+            if (field.Item != null) AssertFolderItem(field.Item, what);
+            else if (field.Edit != IntPtr.Zero || field.Box != null) AssertFolderField(field, what);
+            else throw LocationDenied(what, null);
+        }
+        catch (ToolError) { throw; }
+        catch (Exception) { throw LocationDenied(what, null); }
+    }
+
+    /// Enter in any chord, and Ctrl+M or Ctrl+J, which type a line break.
+    static bool IsCommitChord(IntPtr h, string chord)
+    {
+        ResolvedChord resolved = ResolveChord(h, chord);
+        if (resolved.Unicode.HasValue) return resolved.Unicode.Value == '\r' || resolved.Unicode.Value == '\n';
+        List<ushort> keys = resolved.Keys;
+        if (keys.Contains(0x0D)) return true; // VK_RETURN
+        return (keys.Contains(0xA2) || keys.Contains(0xA3)) && (keys.Contains(0x4D) || keys.Contains(0x4A)); // Ctrl with M or J
+    }
+
+    /// A pick from the band's autocomplete or history dropdown must name a folder.
+    static void AssertDropdownPick(AutomationElement element, string what)
+    {
+        TreeWalker walker = TreeWalker.RawViewWalker;
+        AutomationElement node = element;
+        for (int depth = 0; depth < 4 && node != null; depth++)
+        {
+            ControlType type = node.Current.ControlType;
+            if (type == ControlType.ScrollBar) return; // scrolling the list picks nothing
+            if (type == ControlType.ListItem || type == ControlType.DataItem) { AssertFolderItem(node, what); return; }
+            node = walker.GetParent(node);
+        }
+        throw LocationDenied(what, null);
+    }
+    /// Whether an open dropdown belongs to an address band of window h.
+    static bool OwnsDropdown(IntPtr h, IntPtr root, string rootClass)
+    {
+        if (rootClass == "ComboLBox")
+        {
+            foreach (IntPtr band in DescendantsOfClass(h, AddressBandClass, 4))
+            {
+                IntPtr edit = DescendantOfClass(band, "Edit");
+                COMBOBOXINFO info = new COMBOBOXINFO();
+                info.cbSize = Marshal.SizeOf(typeof(COMBOBOXINFO));
+                if (edit != IntPtr.Zero && GetComboBoxInfo(GetAncestor(edit, 1), ref info) && info.hwndList == root) return true;
+            }
+        }
+        // The autocomplete list, and a history list that cannot be matched, follow the focus.
+        LocationField field = FocusedLocationField(h);
+        return field != null && field.Edit != IntPtr.Zero;
+    }
+
+    static void AssertXamlTarget(IntPtr h, AutomationElement element, string what)
+    {
+        AutomationElement item = XamlSuggestionItem(element);
+        if (item != null)
+        {
+            if (!IsSearchSuggestion(h, item)) AssertFolderItem(item, what);
+            return;
+        }
+        string box;
+        AutomationElement button;
+        AutomationElement text = SuggestBoxTextOf(element, out box, out button);
+        if (text != null)
+        {
+            // A query (go) button of the address box submits it; its delete button only clears it.
+            if (box == "PART_AutoSuggestBox" && button != null && button.Current.AutomationId != "DeleteButton")
+                AssertFolderField(new LocationField { Box = text }, what);
+            return;
+        }
+        AutomationElement node = element;
+        for (int depth = 0; depth < 2 && node != null; depth++)
+        {
+            if (node.Current.AutomationId == "refreshButton")
+            {
+                // The refresh button beside the address box, in case it submits an edited address.
+                AutomationElement address = XamlAddressBoxOf(h);
+                if (address != null) AssertFolderField(new LocationField { Box = address }, what);
+                return;
+            }
+            node = TreeWalker.RawViewWalker.GetParent(node);
+        }
+    }
+    static IntPtr NativeWindowOf(AutomationElement element)
+    {
+        TreeWalker walker = TreeWalker.RawViewWalker;
+        AutomationElement node = element;
+        for (int depth = 0; depth < 24 && node != null; depth++)
+        {
+            int handle = node.Current.NativeWindowHandle;
+            if (handle != 0) return new IntPtr(handle);
+            node = walker.GetParent(node);
+        }
+        return IntPtr.Zero;
+    }
+
+    /// Refuses an element action or a click that would commit an address bar, or pick one of
+    /// its suggestion or history entries, holding anything but an existing local folder.
+    /// hit is the native window under the pointer, or zero for an element action.
+    static void AssertLocationTarget(IntPtr h, AutomationElement element, IntPtr hit, string what)
+    {
+        try
+        {
+            if (hit == IntPtr.Zero && element != null) hit = NativeWindowOf(element);
+            IntPtr band = hit == IntPtr.Zero ? IntPtr.Zero : AddressBandOf(hit);
+            if (band != IntPtr.Zero)
+            {
+                // Beside the breadcrumb, the band's toolbar holds the go/refresh button,
+                // which commits the edit while the address is being edited.
+                if (ClassOf(hit) != "ToolbarWindow32" || InBreadcrumb(hit, band)) return;
+                IntPtr edit = EditingBandEdit(band);
+                if (edit != IntPtr.Zero) AssertFolderField(new LocationField { Edit = edit }, what);
+                return;
+            }
+            IntPtr root = hit == IntPtr.Zero ? IntPtr.Zero : GetAncestor(hit, 2); // GA_ROOT
+            string rootClass = root == IntPtr.Zero ? "" : ClassOf(root);
+            if (rootClass == "ComboLBox" || rootClass == "Auto-Suggest Dropdown")
+            {
+                if (OwnsDropdown(h, root, rootClass)) AssertDropdownPick(element, what);
+                return;
+            }
+            if (element != null && (hit == IntPtr.Zero || IsXamlHost(hit) || IsXamlHost(root)) && IsShellBrowser(h))
+                AssertXamlTarget(h, element, what);
+        }
+        catch (ToolError) { throw; }
+        catch (ElementNotAvailableException) { throw new ToolError("stale_snapshot", "the element is no longer available; observe the window again"); }
+        catch (Exception) { throw LocationDenied(what, null); }
+    }
+    /// AssertLocationTarget for a screen point: judges the window and element under it.
+    static void AssertLocationClick(IntPtr h, POINT point, string what)
+    {
+        IntPtr hit;
+        try { hit = WindowFromPhysicalPoint(point); }
+        catch (EntryPointNotFoundException) { hit = WindowFromPoint(point); }
+        if (hit == IntPtr.Zero) return;
+        IntPtr root = GetAncestor(hit, 2); // GA_ROOT
+        string rootClass = ClassOf(root);
+        AutomationElement element = null;
+        if (rootClass == "ComboLBox" || rootClass == "Auto-Suggest Dropdown" || IsXamlHost(hit) || IsXamlHost(root))
+        {
+            try
+            {
+                element = AutomationElement.FromPoint(new System.Windows.Point(point.X, point.Y));
+                object pid = element == null ? null : element.GetCurrentPropertyValue(AutomationElement.ProcessIdProperty);
+                if (!(pid is int) || !ProcessIdsOf(h).Contains((int)pid)) element = null;
+            }
+            catch (Exception) { element = null; }
+            // An unreadable suggestion popup could be offering a command.
+            if (element == null && rootClass == "Microsoft.UI.Content.PopupWindowSiteBridge" && IsShellBrowser(h))
+                throw LocationDenied(what, null);
+        }
+        AssertLocationTarget(h, element, hit, what);
+    }
+
     public Dictionary<string, object> TypeText(Dictionary<string, object> p)
     {
         CheckCancel(p);
@@ -2773,13 +3275,22 @@ public class WindowsDriver : IPlatformDriver
         AssertInputTarget(h);
         bool changed = Activate(h);
         ResolveWindow(p);
+        // A line break commits an address bar: refuse it there before any key is sent.
+        bool location = text.IndexOf('\n') >= 0 && HasLocationField(h);
+        if (location && SettledLocationField(h) != null) throw TypedBreakDenied(0);
         EnsureOverlay(8000);
         for (int i = 0; i < text.Length; i++)
         {
             CheckCancel(p);
             AssertForegroundInput(h);
             char c = text[i];
-            if (c == '\n') { SendVk(0x0D, false); SendVk(0x0D, true); continue; }
+            if (c == '\n')
+            {
+                // The keys before it (a Tab, a dialog mnemonic) may have moved the focus there.
+                if (location && i > 0 && SettledLocationField(h) != null) throw TypedBreakDenied(i);
+                SendVk(0x0D, false); SendVk(0x0D, true);
+                continue;
+            }
             if (c == '\t') { SendVk(0x09, false); SendVk(0x09, true); continue; }
             if (c == '\r') continue;
             SendUnicode(c, false);
@@ -2873,6 +3384,12 @@ public class WindowsDriver : IPlatformDriver
         PointerTarget from = ResolvePoint(h, p, "from_x", "from_y");
         PointerTarget to = ResolvePoint(h, p, "to_x", "to_y");
         if (from.Surface != to.Surface) throw new ToolError("bad_request", "drag endpoints must be in one window");
+        // Releasing the button over a history or suggestion entry picks it.
+        if (HasLocationField(h))
+        {
+            AssertLocationClick(h, from.Point, "This drag");
+            AssertLocationClick(h, to.Point, "This drag");
+        }
         const string intercepted = "drag_intercepted_by_foreign_window";
         EnsureOverlay(8000);
         CheckCancel(p);
@@ -2977,6 +3494,7 @@ public class WindowsDriver : IPlatformDriver
         AssertInputTarget(h);
         AutomationElement el = ElementAt(h, elementIndex);
         string a = action.Trim().ToLowerInvariant();
+        if (!a.StartsWith("scroll") && HasLocationField(h)) AssertLocationTarget(h, el, IntPtr.Zero, "The " + action + " action");
         object pattern;
 
         if ((a == "raise" || a == "focus") && el.TryGetCurrentPattern(InvokePattern.Pattern, out pattern))
@@ -3091,6 +3609,8 @@ public class WindowsDriver : IPlatformDriver
         object pattern;
         if (!el.TryGetCurrentPattern(op.Pattern, out pattern))
             throw new ToolError("action_unavailable", "element [" + elementIndex + "] does not expose " + name);
+        bool picks = name.StartsWith("Invoke.") || name.StartsWith("Toggle.") || name.StartsWith("SelectionItem.") || name.StartsWith("ExpandCollapse.");
+        if (picks && HasLocationField(h)) AssertLocationTarget(h, el, IntPtr.Zero, name);
         EnsureOverlay(8000);
         CheckCancel(p);
         try { RunOperation(op, pattern, argument); }
@@ -3114,6 +3634,7 @@ public class WindowsDriver : IPlatformDriver
         if (elementIndex < 0) throw new ToolError("bad_request", "invoke_element requires 'element_index'");
         AssertInputTarget(h);
         AutomationElement el = ElementAt(h, elementIndex);
+        if (HasLocationField(h)) AssertLocationTarget(h, el, IntPtr.Zero, "Invoking element [" + elementIndex + "]");
         EnsureOverlay(8000);
         CheckCancel(p);
         object pattern;

@@ -13,13 +13,72 @@ using System.Windows.Forms;
 //   --dark                  black background (capture must not crop dark edges)
 //
 // Commands (written as "<command>:<unique suffix>"): large, move, restore,
-// menu, menuclose, cloak, uncloak, dialog, dialogclose.
+// menu, menuclose, cloak, uncloak, dialog, dialogclose, addressbar (an address
+// bar stand-in holding "cmd /c exit", focused), addressfolder (it holds the
+// Windows folder), addressclose.
 public static class FixtureForm
 {
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string className, string title);
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateWindowExW(int exStyle, string className, string title, int style, int x, int y, int width, int height,
+        IntPtr parent, IntPtr id, IntPtr instance, IntPtr param);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern ushort RegisterClassW(ref WNDCLASS windowClass);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr DefWindowProcW(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool SetWindowTextW(IntPtr hwnd, string text);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
+    [DllImport("comctl32.dll")] static extern bool InitCommonControlsEx(ref INITCOMMONCONTROLSEX controls);
+
+    delegate IntPtr WindowProc(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WNDCLASS
+    {
+        public uint style; public WindowProc lpfnWndProc; public int cbClsExtra, cbWndExtra;
+        public IntPtr hInstance, hIcon, hCursor, hbrBackground; public string lpszMenuName, lpszClassName;
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct INITCOMMONCONTROLSEX { public int dwSize, dwICC; }
+
+    static readonly WindowProc BandProc = DefWindowProcW; // kept alive for the window class
+
+    /// Swallows the Return character, so a permitted Return does not ding.
+    sealed class QuietEdit : NativeWindow
+    {
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0102 && m.WParam.ToInt64() == 13) return; // WM_CHAR '\r'
+            base.WndProc(ref m);
+        }
+    }
+
+    /// The parts of the Win32 address band of File Explorer and the file dialogs that the
+    /// helper inspects: a window of class "Address Band Root", its edit and its go toolbar.
+    sealed class AddressBand
+    {
+        public IntPtr Band, Edit, Go;
+        public QuietEdit Quiet = new QuietEdit();
+
+        public static AddressBand Create(IntPtr parent)
+        {
+            WNDCLASS windowClass = new WNDCLASS { lpfnWndProc = BandProc, hInstance = GetModuleHandleW(null),
+                hbrBackground = new IntPtr(6), lpszClassName = "Address Band Root" }; // COLOR_WINDOW + 1
+            RegisterClassW(ref windowClass); // fails harmlessly once the class exists
+            INITCOMMONCONTROLSEX controls = new INITCOMMONCONTROLSEX { dwSize = 8, dwICC = 0x4 }; // ICC_BAR_CLASSES
+            InitCommonControlsEx(ref controls);
+            const int child = 0x40000000, visible = 0x10000000, border = 0x00800000;
+            AddressBand band = new AddressBand();
+            band.Band = CreateWindowExW(0, "Address Band Root", "", child | visible, 20, 64, 500, 24, parent, new IntPtr(4709), IntPtr.Zero, IntPtr.Zero);
+            band.Edit = CreateWindowExW(0, "Edit", "", child | visible | border | 0x0080, 0, 0, 440, 24, band.Band, new IntPtr(4710), IntPtr.Zero, IntPtr.Zero); // ES_AUTOHSCROLL
+            band.Go = CreateWindowExW(0, "ToolbarWindow32", "", child | visible | 0x0004 | 0x0040, 444, 0, 56, 24, band.Band, new IntPtr(4711), IntPtr.Zero, IntPtr.Zero); // CCS_NORESIZE | CCS_NODIVIDER
+            band.Quiet.AssignHandle(band.Edit);
+            return band;
+        }
+    }
 
     /// Reports the accumulated wheel deltas it receives, so tests can check scroll direction.
     sealed class WheelPanel : Panel
@@ -144,6 +203,7 @@ public static class FixtureForm
             string path = geometryFile;
             string previous = "";
             Rectangle original = Rectangle.Empty;
+            AddressBand address = null;
             Timer timer = new Timer();
             timer.Interval = 40;
             timer.Tick += delegate {
@@ -164,6 +224,19 @@ public static class FixtureForm
                     {
                         int cloak = command.StartsWith("cloak:") ? 1 : 0;
                         DwmSetWindowAttribute(form.Handle, 13, ref cloak, sizeof(int)); // DWMWA_CLOAK
+                    }
+                    else if (command.StartsWith("addressbar:") || command.StartsWith("addressfolder:"))
+                    {
+                        if (address == null) address = AddressBand.Create(form.Handle);
+                        SetWindowTextW(address.Edit, command.StartsWith("addressbar:") ? "cmd /c exit"
+                            : Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+                        SetFocus(address.Edit);
+                    }
+                    else if (command.StartsWith("addressclose:"))
+                    {
+                        if (address != null) DestroyWindow(address.Band);
+                        address = null;
+                        box.Focus();
                     }
                     else if (command.StartsWith("dialog:")) dialog = true;
                     else if (command.StartsWith("dialogclose:"))

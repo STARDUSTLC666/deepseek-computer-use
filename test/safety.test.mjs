@@ -73,6 +73,33 @@ test('the helper enforces the same launch lists as the plugin', async () => {
   assert.deepEqual(listOf('LaunchSchemes'), LAUNCH_SCHEMES);
 });
 
+test('the helper guards every commit point of an address bar, in every approval mode', async () => {
+  // probeTarget skips the helper when approval is "never", so this rule lives in native code only.
+  const source = await readFile(new URL('../native/Driver.cs', import.meta.url), 'utf8');
+  const body = name => {
+    const start = source.indexOf('public Dictionary<string, object> ' + name + '(');
+    assert.ok(start >= 0, name + ' not found in Driver.cs');
+    let depth = 0;
+    for (let i = source.indexOf('{', start); i < source.length; i++) {
+      if (source[i] === '{') depth++;
+      else if (source[i] === '}' && --depth === 0) return source.slice(start, i + 1);
+    }
+    return assert.fail(name + ' has no end');
+  };
+  assert.match(body('PressKey'), /IsCommitChord\(h, key\)\) AssertLocationCommit\(h, /);
+  const typing = body('TypeText');
+  assert.match(typing, /SettledLocationField\(h\) != null\) throw TypedBreakDenied\(0\);\s+EnsureOverlay/, 'refused before any key is sent');
+  assert.match(typing, /if \(c == '\\n'\)\s*\{[^}]*TypedBreakDenied\(i\)[^}]*SendVk\(0x0D/, 'every line break is checked before Return is sent');
+  for (const name of ['Click', 'Drag']) assert.match(body(name), /AssertLocationClick\(h, /, name);
+  for (const name of ['Click', 'PerformSecondaryAction', 'PerformAction', 'InvokeElement']) assert.match(body(name), /AssertLocationTarget\(h, /, name);
+  const click = body('Click');
+  assert.ok(click.indexOf('AssertLocationTarget(') < click.indexOf('.Invoke()'), 'Click judges the element before its Invoke fast path');
+  const rule = /static bool IsFolderLocation\(string text\)[\s\S]*?\r?\n {4}\}\r?\n/.exec(source)?.[0] ?? '';
+  for (const piece of ['ExpandEnvironmentVariables', '!IsAbsoluteLocal(path)', 'part.EndsWith(".")', 'Directory.Exists(path)']) {
+    assert.ok(rule.includes(piece), 'IsFolderLocation should contain ' + piece);
+  }
+});
+
 const target = { id: 123, title: 'Fixture', className: 'WindowsForms10.Window', app: app('C:\\tools\\fixture.exe') };
 
 function setup(replies = {}, config = {}) {

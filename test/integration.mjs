@@ -341,8 +341,37 @@ try {
       assert.fail('scroll direction: expected "wheel v=-120 h=120", the fixture reports ' + JSON.stringify(actual.matches[0]?.name));
     }
     console.log('scroll direction: ' + report.matches[0].name);
+
+    // File Explorer's address bar runs what it commits. The fixture's stand-in (an "Address Band Root"
+    // window with an edit and a go toolbar) shows the helper refusing every commit of a non-folder.
+    await changeGeometry('addressbar');
+    await delay(300);
+    const refusedCommit = error => error.code === 'hard_denied' && /address bar/.test(error.message);
+    await observe();
+    await assert.rejects(tools.get('press_key').execute({ window: { id: target.id }, key: 'Return' }, {}), refusedCommit);
+    await observe();
+    await assert.rejects(tools.get('type_text').execute({ window: { id: target.id }, text: 'x\n' }, {}),
+      error => refusedCommit(error) && /Nothing was typed/.test(error.message));
+    const addressValue = async () => (await tools.get('find_element').execute({ window: { id: target.id }, automation_id: '4710' }, {})).matches[0]?.value;
+    assert.equal(await addressValue(), 'cmd /c exit', 'no key may reach the address bar');
+    const go = (await tools.get('find_element').execute({ window: { id: target.id }, automation_id: '4711' }, {})).matches[0];
+    assert.ok(go, 'the go toolbar should be found by automation id');
+    const goClient = (await observe()).clientBounds;
+    const goPoint = { relative: true, x: relative(go.x + go.width / 2, goClient.x, goClient.width), y: relative(go.y + go.height / 2, goClient.y, goClient.height) };
+    await assert.rejects(tools.get('click').execute({ window: { id: target.id }, ...goPoint }, {}), refusedCommit);
+    await observe();
+    await assert.rejects(win.pressKey('Return'), { code: 'hard_denied' });
+    await changeGeometry('addressfolder');
+    await delay(300);
+    await observe();
+    assert.equal((await tools.get('press_key').execute({ window: { id: target.id }, key: 'Return' }, {})).pressed, 'Return');
+    assert.equal((await tools.get('click').execute({ window: { id: target.id }, ...goPoint }, {})).clicked, 'pointer');
+    await changeGeometry('addressclose');
+    await delay(200);
+    console.log('address bar: Return, a typed line break, the go button and cua pressKey refused for "cmd /c exit"; Return and go allowed for a folder');
   } catch (error) {
-    if (!['focus_failed', 'pointer_intercepted_by_foreign_window'].includes(error.code)) throw error;
+    // cua facade calls carry the DSH CUA code and keep the plugin code in legacyCode.
+    if (!['focus_failed', 'pointer_intercepted_by_foreign_window'].includes(error.legacyCode ?? error.code)) throw error;
     console.log('SKIP remaining physical input: Windows input guard returned ' + error.code + ': ' + error.message);
   }
 
