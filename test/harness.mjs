@@ -57,6 +57,8 @@ async function probe(ctx, config) {
   const handles = [];
   const approvals = [];
   const appApprovals = [];
+  const actionQuestions = [];
+  const systemInputQuestions = [];
   const answerer = ctx.on('approval/request', async req => {
     assert.ok(config.names.includes(req.toolName), 'Only fixture plugin approvals are allowed');
     approvals.push(req);
@@ -64,6 +66,15 @@ async function probe(ctx, config) {
   });
   const appAnswerer = ctx.on('user-questions/request', (request, next) => {
     const question = request.questions[0];
+    if (question?.id === 'cua-action-approval') {
+      actionQuestions.push(question.detail);
+      return { answers: [{ id: question.id, selected: [question.intent.approve] }] };
+    }
+    if (question?.id === 'cua-system-input') {
+      // Refused, so this check never moves the real pointer.
+      systemInputQuestions.push(request.agent);
+      return { answers: [{ id: question.id, selected: [question.intent.reject] }] };
+    }
     if (question?.id !== 'cua-app-access') return next();
     appApprovals.push(request.agent);
     return { answers: [{ id: question.id, selected: [question.intent.approve] }] };
@@ -106,17 +117,17 @@ async function probe(ctx, config) {
     const stateSchema = schemas.find(tool => tool.name === 'get_window_state').parameters;
     assert.deepEqual(api.validateJsonSchemaValue(stateSchema, params, ''), []);
 
-    // The real ApprovalService must reject 'never' and persist that decision.
-    ctx.approval.setPolicy(a, 'never');
-    const denied = await execute(a, 'get_window_state', params);
-    assert.equal(denied.isError, true);
-    assert.match(JSON.stringify(denied.content), /did not approve/);
-    assert.equal(approvals.length, 0);
-    assert.ok(a.session.snapshotEvents().some(event => event.type === 'approval/decided' && event.data.outcome === 'rejected'));
-    ctx.approval.setPolicy(a, 'ask');
+    // Full access: the danger-full-access preset turns the sandbox off and sets approval policy
+    // 'never', under which the real ApprovalService rejects without asking anyone. App consent,
+    // action confirmations and system input are asked through User Questions instead.
+    const presets = ctx.get('permissionPresets');
+    assert.ok(presets?.names?.includes('danger-full-access'), 'The host must offer the danger-full-access preset');
+    const startPreset = presets.current(a.session);
+    presets.set(a.session, 'danger-full-access');
+    assert.equal(ctx.approval.effectivePolicy(a.session), 'never');
 
     const observed = await success(a, 'get_window_state', params);
-    assert.equal(appApprovals.length, 1);
+    assert.equal(appApprovals.length, 1, 'App consent must be asked under the never policy');
     assert.ok(observed.content.some(part => part.type === 'image'), 'The model must receive an image block');
     const state = observed.value;
     const image = state.screenshots[0].attachment;
@@ -129,10 +140,62 @@ async function probe(ctx, config) {
     await success(a, 'set_value', { window, element_index: edit.index, value: text });
     let after = (await success(a, 'get_window_state', params)).value;
     assert.ok(after.accessibility.tree.includes(text));
-    const button = after.accessibility.elements.find(element => element.name === 'Delete all');
+    let button = after.accessibility.elements.find(element => element.name === 'Delete all');
     assert.ok(button);
     await success(a, 'click', { window, element_index: button.index });
+    assert.equal(actionQuestions.length, 1, 'Under never the clear button is confirmed through User Questions');
+    assert.match(actionQuestions[0], /Delete all/);
+    after = (await success(a, 'get_window_state', params)).value;
+    assert.ok(!after.accessibility.tree.includes(text), 'The confirmed native action must change the fixture');
+
+    // Real pointer input asks once per session; the refusal sends nothing and holds.
+    const pointerEdit = after.accessibility.elements.find(element => element.role === 'Edit');
+    for (let i = 0; i < 2; i++) {
+      const pointer = await execute(a, 'mouse_move', { window, element_index: pointerEdit.index, useSystemInput: true });
+      assert.equal(pointer.isError, true);
+      assert.match(JSON.stringify(pointer.content), /SYSTEM_INPUT_DENIED/);
+    }
+    assert.equal(systemInputQuestions.length, 1, 'A system input answer holds for the session');
+
+    // cua_run_code runs its program in the PTC runtime, here outside the sandbox, and acts natively.
+    let programRun = 'SKIP: this Agent has the raw cua tool';
+    if (cuaTools[0] === 'cua_run_code') {
+      const programText = 'cua_run_code 实跑 ' + Date.now();
+      const consents = appApprovals.length;
+      const code = [
+        "const [appInfo] = await cua.findApps('dsh-cu-fixture');",
+        'const app = await cua.getApp(appInfo.id);',
+        'const [windowInfo] = await app.getWindows();',
+        'const win = await app.getWindow(windowInfo.windowId);',
+        'const tree = await win.getAccessibilityTree();',
+        'const edit = /\\[(\\d+)\\] Edit\\b/.exec(tree);',
+        "if (!edit) throw new Error('no Edit in the fixture tree: ' + tree.slice(0, 300));",
+        'const written = await win.setValue(edit[1], ' + JSON.stringify(programText) + ');',
+        "await inspect('setValue dispatched: ' + written.dispatched);",
+      ].join('\n');
+      const ran = await execute(a, 'cua_run_code', { code }, AbortSignal.timeout(60_000));
+      assert.equal(ran.isError, false, JSON.stringify(ran.content));
+      assert.match(JSON.stringify(ran.value.display), /setValue dispatched: true/);
+      assert.equal(appApprovals.length, consents, 'cua_run_code must reuse the session grant of the flat tools');
+      after = (await success(a, 'get_window_state', params)).value;
+      assert.ok(after.accessibility.tree.includes(programText), 'The cua_run_code program must change the fixture');
+      programRun = 'passed: the program ran unsandboxed and set the fixture text';
+    }
+    assert.equal(approvals.length, 0, 'The rejecting approval seam must stay unused under never');
+    assert.ok(!a.session.snapshotEvents().some(event => event.type === 'approval/asked'));
+
+    // Back on the starting preset the same confirmation goes through the DSH approval seam.
+    presets.set(a.session, startPreset);
+    ctx.approval.setPolicy(a, 'ask');
+    assert.equal(ctx.approval.effectivePolicy(a.session), 'ask');
+    const askEdit = after.accessibility.elements.find(element => element.role === 'Edit');
+    await success(a, 'set_value', { window, element_index: askEdit.index, value: text });
+    after = (await success(a, 'get_window_state', params)).value;
+    assert.ok(after.accessibility.tree.includes(text));
+    button = after.accessibility.elements.find(element => element.name === 'Delete all');
+    await success(a, 'click', { window, element_index: button.index });
     assert.equal(approvals.length, 1, 'The fixture clear button needs its own approval');
+    assert.equal(actionQuestions.length, 1);
     after = (await success(a, 'get_window_state', params)).value;
     assert.ok(!after.accessibility.tree.includes(text), 'The approved native action must change the fixture');
 
@@ -181,8 +244,9 @@ async function probe(ctx, config) {
     const freshEdit = after.accessibility.elements.find(element => element.role === 'Edit');
     await success(a, 'set_value', { window, element_index: freshEdit.index, value: '' });
     const focus = await execute(a, 'click', { window, element_index: freshEdit.index });
-    let nativeCancellation = 'SKIP: fixture focus unavailable';
-    let nativeHoldRelease = 'SKIP: fixture focus unavailable';
+    const focusSkip = 'SKIP: fixture focus unavailable' + (focus.isError ? ' (' + JSON.stringify(focus.content).slice(0, 240) + ')' : '');
+    let nativeCancellation = focusSkip;
+    let nativeHoldRelease = focusSkip;
     if (!focus.isError) {
       const held = await execute(a, 'click', { window, element_index: freshEdit.index, holdMs: 300 });
       if (!held.isError) {
@@ -223,6 +287,7 @@ async function probe(ctx, config) {
     }
     a.session.append('turn/end', { turn: nativeCancellation.startsWith('SKIP') ? 0 : 1, reason: { kind: 'completed' } });
     return { toolCount: schemas.length, agentCuaTool: cuaTools[0], skillRegistered: true, approvalAudit: true,
+      fullAccessQuestions: true, systemInputQuestion: true, programRun,
       screenshotStored: true, imageRendered: true, nativeSetValue: true, nativeClick: true,
       sessionIsolation: true, turnEndBlocked: true, proactiveTurnStop: true, failedInputRecovery: true,
       nativeCancellation, nativeHoldRelease, audio: 'SKIP: no recording performed' };

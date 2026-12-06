@@ -61,14 +61,56 @@ test('malformed model arguments fail before any helper request', async () => {
   assert.deepEqual(calls, []);
 });
 
-test('DSH approval never policy still goes through its rejecting service', async () => {
+test('under the DSH never policy app consent, system input and actions are asked as questions', async () => {
+  const asked = [];
+  let action = 'Allow once';
+  const { tools } = setup({ dryRun: true, approval: 'always' }, {
+    approval: { effectivePolicy: () => 'never', request: async () => assert.fail('never rejects without asking, so the seam must not decide') },
+    userQuestions: { ask: async request => {
+      assert.equal(request.questions.length, 1);
+      const [question] = request.questions;
+      asked.push(question.id);
+      // DSH refuses an approval intent unless its labels are exactly the offered options.
+      const labels = [question.intent.approve, question.intent.reject, ...(question.intent.always ? [question.intent.always] : [])];
+      assert.deepEqual(question.options.map(option => option.label).sort(), labels.sort());
+      assert.ok(question.detail);
+      if (question.id !== 'cua-action-approval') return { answers: [{ id: question.id, selected: [question.intent.approve] }] };
+      if (action instanceof Error) throw action;
+      return { answers: [{ id: question.id, selected: [action] }] };
+    } },
+  });
+  const exec = { agent: { session: { id: 'full-access' } } };
+  await tools.get('click').execute({ window, x: 1, y: 2 }, exec);
+  assert.deepEqual(asked, ['cua-app-access', 'cua-action-approval']);
+  await tools.get('mouse_move').execute({ window, x: 1, y: 2, useSystemInput: true }, exec);
+  assert.deepEqual(asked.slice(2), ['cua-system-input', 'cua-action-approval']);
+  // A refused action needs a fresh observation before the next input, as under 'ask'.
+  const observe = () => tools.get('get_window_state').execute({ window, include_screenshot: false, include_text: true }, exec);
+  action = 'Deny';
+  await assert.rejects(() => tools.get('click').execute({ window, x: 1, y: 2 }, exec), { code: 'approval_denied' });
+  await observe();
+  action = Object.assign(new Error('dismissed'), { code: 'ASK_CANCELLED' });
+  await assert.rejects(() => tools.get('click').execute({ window, x: 1, y: 2 }, exec), { code: 'approval_denied', message: /dismissed/ });
+  await observe();
+  action = 'Allow once';
+  await tools.get('mouse_move').execute({ window, x: 1, y: 2, useSystemInput: true }, exec);
+  // App consent and system input hold for the session; each action answer covers one action.
+  assert.deepEqual(asked.slice(4), ['cua-action-approval', 'cua-action-approval', 'cua-action-approval']);
+});
+
+test('under the DSH never policy without a question answerer the rejecting seam decides', async () => {
   let requests = 0;
-  const ctx = { get: () => ({
-    effectivePolicy: () => 'never',
-    request: async () => { requests += 1; return 'rejected'; },
-  }) };
+  let failure = Object.assign(new Error('no answerer'), { code: 'NO_PROVIDER' });
+  const approval = { effectivePolicy: () => 'never', request: async () => { requests += 1; return 'rejected'; } };
+  const ctx = { get: name => name === 'userQuestions' ? { ask: async () => { throw failure; } } : approval };
+  const exec = { agent: { session: { id: 'full-access' } } };
+  await assert.rejects(() => requestApproval(ctx, exec, { toolName: 'click', reason: 'Delete all' }), { code: 'approval_denied' });
+  // Without an Agent nobody can be asked either.
   await assert.rejects(() => requestApproval(ctx, {}, { toolName: 'click', reason: 'Delete all' }), { code: 'approval_denied' });
-  assert.equal(requests, 1);
+  assert.equal(requests, 2);
+  failure = Object.assign(new Error('subagent'), { code: 'DELEGATED_CALLER' });
+  await assert.rejects(() => requestApproval(ctx, exec, { toolName: 'click', reason: 'Delete all' }), { code: 'approval_unavailable' });
+  assert.equal(requests, 2);
 });
 
 test('app consent is isolated by DSH session and reused within that session', async () => {

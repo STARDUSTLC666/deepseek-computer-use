@@ -140,6 +140,8 @@ publish, install, 删除, 卸载, 支付, 提交 …) asks for confirmation. The
 the element for an element click, the control under the pointer for a pixel
 click, and the focused control for Enter, Space or a typed newline. In a classic
 dialog, OK / Yes is judged by the dialog's title and message too.
+These consent and confirmation questions are asked in every permission mode,
+including Full access, where DSH's own approval prompts are off.
 
 `launch_app` starts windowed `.exe` programs (full path or a name such as
 `notepad`), app ids from `list_apps`, and http, https, mailto or ms-settings
